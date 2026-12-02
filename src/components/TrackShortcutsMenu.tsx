@@ -8,6 +8,7 @@ import { usePlayNextText } from '@/locales/playNext'
 import { useSongInformationText } from '@/locales/songInformation'
 import { songInformationRoute } from '@/helpers/songInformation'
 import { refreshTrackArtwork } from '@/helpers/neteaseArtwork'
+import { verifyArtworkImage } from '@/helpers/artworkImage'
 import { neteaseArtworkKey } from '@/utils/imageUtils'
 import { useArtworkRefreshText } from '@/locales/artworkRefresh'
 import { Alert } from 'react-native'
@@ -94,7 +95,7 @@ export const TrackShortcutsMenu = ({
 		await match(id)
 			.with('refresh-artwork', async () => {
 				try {
-					if (!await refreshTrackArtwork(track)) Alert.alert(artworkText.action, artworkText.failed)
+					if (!await refreshTrackArtwork(track, verifyArtworkImage)) Alert.alert(artworkText.action, artworkText.failed)
 				} catch { Alert.alert(artworkText.action, artworkText.failed) }
 			})
 			.with('song-information', () => router.push(songInformationRoute(track, myTrackPlayer.getCurrentMusic())))

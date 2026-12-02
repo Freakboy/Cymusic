@@ -38,7 +38,8 @@ import { fetchSourceLyric, mergeSourceLyric, normalizeSourceLyric } from './sour
 import type { SourceLyric } from './sourceLyric'
 import type { SourceMusicApi } from './userApi/importMusicSource'
 import { resolveQQMid } from '@/player/sourceResolver/qqMatch'
-import { sourceId } from '@/player/sourceIdentity'
+import { songKey, sourceId } from '@/player/sourceIdentity'
+import { sourceFailureKind, type PlaybackFailureKind } from '@/player/sourceFailure'
 
 import { fakeAudioMp3Uri } from '@/constants/images'
 import { nowLanguage } from '@/utils/i18n'
@@ -67,6 +68,7 @@ import {
 	trackSourceLoadingStore,
 	playbackIntentStore,
 	playbackFailureStore,
+	playbackFailureReasonStore,
 } from '@/player/PlayerStore'
 
 import {
@@ -108,6 +110,7 @@ export {
 	trackSourceLoadingStore,
 	playbackIntentStore,
 	playbackFailureStore,
+	playbackFailureReasonStore,
 }
 
 export function useCurrentQuality() {
@@ -178,7 +181,7 @@ function watchPlaybackDeadline() {
 		if (nativeQueue !== owner || playbackIntentStore.getValue() !== 'play') return
 		if (ReactNativeTrackPlayer.getPlaybackState() === PlaybackState.Ready && ReactNativeTrackPlayer.isPlaying()) return
 		// A stalled load is retryable, but does not prove that the URL is bad.
-		void failToPlay(false, false).catch((error) => logError('播放加载超时', error))
+		void failToPlay(false, false, 'timeout').catch((error) => logError('播放加载超时', error))
 	}, 45000)
 	playbackDeadline = timer
 }
@@ -431,6 +434,7 @@ function adoptPreparedTransition(item: MediaItem | null | undefined, index: numb
 		retireTrackSkip()
 		trackSourceLoadingStore.setValue(null)
 		playbackFailureStore.setValue(false)
+		playbackFailureReasonStore.setValue(null)
 		nativeQueue = { token: target.token, track, startedAt: Date.now(), handoffConsumed: false }
 		setCurrentMusic(track)
 		PersistStatus.set('music.musicItem', track)
@@ -661,7 +665,7 @@ const getFakeNextTrack = (): Track => {
 }
 
 /** 播放失败时的情况 */
-async function failToPlay(retry = false, confirmed = true) {
+async function failToPlay(retry = false, confirmed = true, reason: PlaybackFailureKind = 'native') {
 	clearPlaybackDeadline()
 	retirePreparedSlot()
 	setCurrentStreamPriority(false)
@@ -671,6 +675,7 @@ async function failToPlay(retry = false, confirmed = true) {
 	retireTrackSkip()
 	if (!failedMusic) return
 	playbackFailureStore.setValue(true)
+	playbackFailureReasonStore.setValue(reason)
 	const owned = nativeQueue && isSameMediaItem(failedMusic, nativeQueue.track as IMusic.IMusicItem)
 		? nativeQueue.track : null
 	invalidateSource(failedMusic, confirmed ? owned?.url : undefined)
@@ -1314,8 +1319,12 @@ const deleteMusicApiById = (musicApiId: string) => {
 		{ text: '确定', onPress: () => logInfo('Add alert closed') },
 	])
 }
-const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, skipOperation?: symbol, retryAttempt = 0, fresh = false) => {
+type CopyrightAdvance = { visited: Set<string>; remaining: number }
+const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, skipOperation?: symbol, retryAttempt = 0, fresh = false, copyrightAdvance?: CopyrightAdvance): Promise<void> => {
 	let trackSourceLoadingToken: string | null = null
+	let intentRevision = controlRevision
+	let resolvingSourceRevision = sourceRevision
+	let resolvingQueue: IMusic.IMusicItem[] | null = null
 	try {
 		// A direct selection supersedes an older Next/Previous request. Its late
 		// finally must not clear a newer navigation operation with the same direction.
@@ -1330,6 +1339,8 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 			throw new Error(PlayFailReason.PLAY_LIST_IS_EMPTY)
 		}
 		setPlaybackIntent('play')
+		intentRevision = controlRevision
+		resolvingSourceRevision = sourceRevision
 		automaticRetry = retryAttempt
 		if (isCurrentMusic(musicItem) && nativeQueue &&
 			isSameMediaItem(musicItem, nativeQueue.track as IMusic.IMusicItem) &&
@@ -1369,7 +1380,9 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 		}
 
 		trackSourceLoadingToken = createTrackSourceLoadingToken(musicItem)
+		resolvingQueue = getPlayList()
 		playbackFailureStore.setValue(false)
+		playbackFailureReasonStore.setValue(null)
 		clearPlaybackDeadline()
 		retirePreparedSlot()
 		setCurrentStreamPriority(true)
@@ -1444,7 +1457,30 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 			// empty queue
 		} else {
 			logError('播放失败', e)
-			if (trackSourceLoadingToken) await failToPlay(false, false)
+			if (trackSourceLoadingToken) {
+				const reason = sourceFailureKind(e)
+				await failToPlay(false, false, reason)
+				if (reason === 'copyright' && musicItem && intentRevision === controlRevision &&
+					resolvingSourceRevision === sourceRevision && resolvingQueue === getPlayList() &&
+					trackSourceLoadingStore.getValue() === trackSourceLoadingToken &&
+					isCurrentMusic(musicItem) && playbackIntentStore.getValue() === 'play') {
+					// At most one pass / 20 distinct songs per user operation, even in single-repeat.
+					const chain = copyrightAdvance ?? { visited: new Set<string>(), remaining: 20 }
+					chain.visited.add(songKey(musicItem))
+					chain.remaining--
+					const queue = resolvingQueue ?? []
+					const index = getMusicIndex(musicItem)
+					let next: IMusic.IMusicItem | undefined
+					for (let offset = 1; index >= 0 && offset <= queue.length; offset++) {
+						const candidate = queue[(index + offset) % queue.length]
+						if (!chain.visited.has(songKey(candidate))) { next = candidate; break }
+					}
+					if (next && chain.remaining > 0) {
+						if (!copyrightAdvance) showToast('歌曲版权受限', '正在尝试下一首', 'info')
+						await play(next, true, undefined, 0, false, chain)
+					}
+				}
+			}
 		}
 	} finally {
 		if (

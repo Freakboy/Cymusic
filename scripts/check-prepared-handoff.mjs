@@ -90,6 +90,7 @@ function runtime() {
 		'./sourceLyric': sourceLyric,
 		'@/player/sourceResolver/qqMatch': h.load('src/player/sourceResolver/qqMatch.ts'),
 		'@/player/sourceIdentity': h.load('src/player/sourceIdentity.ts'),
+		'@/player/sourceFailure': h.load('src/player/sourceFailure.ts'),
 		'@/constants/images': { fakeAudioMp3Uri: 'file:///app/silence.mp3' },
 		'@/utils/i18n': { nowLanguage: state('zh') },
 		'@/utils/utils': { showToast() {} },

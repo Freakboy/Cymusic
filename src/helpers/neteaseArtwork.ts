@@ -48,8 +48,8 @@ export function subscribeArtworkRefresh(track: ArtworkTrack, listener: (uri: str
 	listeners.add(listener)
 	return () => { listeners.delete(listener); if (!listeners.size) refreshListeners.delete(key) }
 }
-/** User initiated exact-ID lookup; candidate is saved only by the image load callback. */
-export async function refreshTrackArtwork(track: ArtworkTrack): Promise<boolean> {
+/** Exact-ID refresh. UI callers supply a decoder so success means saved, not merely a candidate. */
+export async function refreshTrackArtwork(track: ArtworkTrack, verify?: (uri: string, active: () => boolean) => Promise<boolean>): Promise<boolean> {
 	const key = neteaseArtworkKey(track)
 	if (!key) return false
 	const revision = ++refreshSequence
@@ -58,11 +58,35 @@ export async function refreshTrackArtwork(track: ArtworkTrack): Promise<boolean>
 	if (refreshRevisions.size > 128) refreshRevisions.delete(refreshRevisions.keys().next().value!)
 	updates.delete(key)
 	cache.delete(String(track.id))
-	const result = await repairNeteaseArtwork(track, [], { detailOnly: true,
-		isActive: () => !!refreshListeners.get(key)?.size })
-	if (!result.artwork || refreshRevisions.get(key) !== revision) return false
-	for (const listener of refreshListeners.get(key) ?? []) listener(result.artwork, revision)
-	return !!refreshListeners.get(key)?.size
+	const started = Date.now()
+	let expired = false
+	const active = () => !expired && refreshRevisions.get(key) === revision && Date.now() - started < 24000 &&
+		(!!verify || !!refreshListeners.get(key)?.size)
+	const refresh = async () => {
+		const result = await repairNeteaseArtwork(track, [], { detailOnly: true, isActive: active })
+		if (!result.artwork || !active()) return false
+		if (verify) {
+			for (const uri of (result.candidates ?? [result.artwork]).slice(0, 16)) {
+				if (!active()) return false
+				const requestUri = `${uri}${uri.includes('?') ? '&' : '?'}cymusicArtworkRetry=${started}-${revision}`
+				if (!await verify(requestUri, active) || !active()) continue
+				updateTrackArtwork(track, uri, { revision, manual: true })
+				for (const listener of [...(refreshListeners.get(key) ?? [])]) listener(uri, revision)
+				return true
+			}
+			return false
+		}
+		for (const listener of [...(refreshListeners.get(key) ?? [])]) listener(result.artwork, revision)
+		return !!refreshListeners.get(key)?.size
+	}
+	if (!verify) return refresh()
+	// This includes waiting for the shared detail/decode queues, not just native loading.
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		return await Promise.race([refresh(), new Promise<boolean>(resolve => {
+			timer = setTimeout(() => { expired = true; resolve(false) }, 24000)
+		})])
+	} finally { if (timer !== undefined) clearTimeout(timer) }
 }
 
 function detailArtwork(id: string, isActive: () => boolean = () => true): Promise<DetailResult> {
@@ -92,11 +116,13 @@ function detailArtwork(id: string, isActive: () => boolean = () => true): Promis
 				if (song) {
 					// A syntactically valid picUrl can still contain an obsolete ID/hash.
 					const albums = [song.al, song.album]
-					urls = [...new Set([
+					const primary = [...new Set([
 						...albums.map(album => neteaseImage(album?.pic_str, album?.picId_str, album?.picId, album?.pic)),
 						normalizeNeteaseSong(song).artwork,
 						...albums.map(album => album?.picUrl),
-					].flatMap(neteaseArtworkCandidates))].slice(0, 16)
+					].map(usableArtwork).filter((uri): uri is string => !!uri && /^https?:/.test(uri)))]
+					// Try distinct metadata alternatives before spending time on every CDN mirror.
+					urls = [...new Set([...primary, ...primary.flatMap(neteaseArtworkCandidates)])].slice(0, 16)
 				}
 			} catch { transient = true }
 			cache.delete(id)

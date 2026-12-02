@@ -26,6 +26,7 @@ import {
 import type { Track } from './types'
 import { toMediaItem, type MediaItemPlaybackOptions } from './mediaItem'
 import { onPreparationInvalidated } from './preparationInvalidation'
+import { resolutionFailure, sourceFailureKind, type SourceAttemptFailure } from './sourceFailure'
 
 export { withSourceRuntimeLock } from './sourceResolver/runtime'
 export type ResolveSourceRequestType = 'current' | 'preload'
@@ -236,6 +237,7 @@ async function resolveUncached(
 		const qualities: IMusic.IQualityKey[] = ['flac', '320k', '128k']
 		const requestedQuality = qualityStore.getValue()
 		let touchedRuntime = false
+		const failures: SourceAttemptFailure[] = []
 		try {
 			for (const platform of RESOLUTION_PLATFORMS) {
 				const candidates: { api: IMusic.MusicApi; loaded: IMusic.MusicApi; qualities: IMusic.IQualityKey[] }[] = []
@@ -246,7 +248,8 @@ async function resolveUncached(
 					try {
 						if (isLxSource(api)) touchedRuntime = true
 						loaded = await loadResolverSource(api)
-					} catch {
+					} catch (error) {
+						failures.push({ stage: 'load', platform, kind: sourceFailureKind(error, false) })
 						continue
 					}
 					if (!supportsPlatform(loaded, platform)) continue
@@ -267,6 +270,7 @@ async function resolveUncached(
 					musicInfo = await resolvePlatformMusicInfo(item, platform, signal, fresh)
 				} catch (error) {
 					if (signal.aborted) throw error
+					failures.push({ stage: 'match', platform, kind: sourceFailureKind(error, false) })
 					continue
 				}
 				for (const { api, loaded: candidate, qualities: allowedQualities } of candidates) {
@@ -276,7 +280,8 @@ async function resolveUncached(
 					if (isLxSource(api)) {
 						try {
 							loaded = await loadResolverSource(api)
-						} catch {
+						} catch (error) {
+							failures.push({ stage: 'load', platform, kind: sourceFailureKind(error, false) })
 							continue
 						}
 					}
@@ -310,13 +315,16 @@ async function resolveUncached(
 									wasCached: false,
 									cacheIdentity: identity,
 								}
+							failures.push({ stage: 'url', platform, quality,
+								kind: sourceFailureKind(source) === 'copyright' ? 'copyright' : 'invalid_source' })
 						} catch (error) {
 							if (signal.aborted) throw error
+							failures.push({ stage: 'url', platform, quality, kind: sourceFailureKind(error) })
 						}
 					}
 				}
 			}
-			throw new Error('无法获取可播放音源')
+			throw resolutionFailure(failures)
 		} finally {
 			// Fallback closures belong to a runtime. Restore the selected closure before unlocking.
 			if (touchedRuntime) {

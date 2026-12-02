@@ -13,15 +13,18 @@ function fixture(initial, loader = async () => ({ width: 50, height: 50, release
 	const requests = [], details = [], writes = [], clock = fakeClock(), revisions = new Map()
 	const stores = { playListsStore: { getValue: () => lists, setValue: next => { lists = next } } }
 	const persistence = { set: (key, next) => { writes.push({ key, next }) } }
-	const recovery = loadModule('src/helpers/playlistArtworkRecovery.ts', {
+	const decoder = loadModule('src/helpers/artworkImage.ts', {
 		'expo-image': { Image: { loadAsync: uri => { requests.push(uri); return loader(uri) } } },
+	}, { ...clock, Date: { now: () => clock.now } })
+	const recovery = loadModule('src/helpers/playlistArtworkRecovery.ts', {
+		'./artworkImage': decoder,
 		'@/player/PlayerStore': stores,
 		'@/store/PersistStatus': persistence,
 		'@/utils/imageUtils': images, './playlistArtworkPolicy': policy,
 		'./neteaseArtwork': { artworkRefreshRevision: track => revisions.get(track.id) ?? 0, repairNeteaseArtwork: async track => {
-			details.push(track.id); return { artwork: `https://new/${track.id}.jpg` }
+			details.push(track.id); return { artwork: `https://new/${track.id}.jpg`, candidates: track.alternatives }
 		} },
-	}, { ...clock })
+	}, { ...clock, Date: { now: () => clock.now } })
 	return { ...recovery, clock, requests, details, writes, revisions, get lists() { return lists }, set lists(next) { lists = next },
 		refresh(latest) {
 			return loadModule('src/helpers/remotePlaylistStore.ts', {
@@ -197,5 +200,22 @@ await check('manual refresh begun during background decode fences both confirmat
 		assert.equal(f.writes.length, 0, 'Background completion cannot confirm or invalidate an image from a newer manual request')
 		assert.equal(f.lists[0], initial)
 	}
+})
+await check('automatic head recovery tries later exact-ID candidates rather than giving up on the first bad URL', async () => {
+	const f = fixture(list([song('1', { alternatives: ['https://new/1.jpg', 'https://alternate/1.jpg'] })]), async uri => {
+		if (uri.startsWith('https://new/')) throw new Error('stale image ID')
+		return { width: 10, height: 10, release() {} }
+	})
+	await f.recoverPlaylistHeadArtwork('list')
+	assert.equal(f.lists[0].coverImg, 'https://alternate/1.jpg')
+})
+await check('many silent exact-ID candidates obey the per-song time budget without releasing hung native slots', async () => {
+	const gate = deferred(), f = fixture(list([song('1', { alternatives: [1, 2, 3, 4].map(i => `https://silent/${i}.jpg`) })]), () => gate.promise)
+	const task = f.recoverPlaylistHeadArtwork('list'); await flush()
+	for (let i = 0; i < 3; i++) { f.clock.advance(8000); await flush() }
+	await task
+	assert.equal(f.requests.length, 2); assert.equal(f.writes.length, 0)
+	gate.resolve({ width: 20, height: 20, release() {} }); await flush()
+	assert.equal(f.clock.pending, 0)
 })
 finish()

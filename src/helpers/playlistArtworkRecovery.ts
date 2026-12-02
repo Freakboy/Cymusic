@@ -1,38 +1,9 @@
-import { Image } from 'expo-image'
 import { playListsStore } from '@/player/PlayerStore'
 import PersistStatus from '@/store/PersistStatus'
 import { usableArtwork, neteaseArtworkKey } from '@/utils/imageUtils'
 import { artworkRefreshRevision, repairNeteaseArtwork } from './neteaseArtwork'
 import { PLAYLIST_ARTWORK_HEAD_LIMIT, withHeadSongCover } from './playlistArtworkPolicy'
-
-// Image decodes are separately bounded, including requests whose JS deadline expired.
-let running = 0
-const waiting: (() => void)[] = []
-function verifyImage(uri: string, active: () => boolean): Promise<boolean> {
-	return new Promise(resolve => {
-		if (waiting.length >= 32 || !active()) { resolve(false); return }
-		let expired = false
-		const timer = setTimeout(() => { expired = true; resolve(false) }, 8000)
-		const run = () => {
-			if (expired || !active()) { clearTimeout(timer); resolve(false); waiting.shift()?.(); return }
-			running++
-			void (async () => {
-				try {
-					const image = await Image.loadAsync(uri, { maxWidth: 512, maxHeight: 512 })
-					try { resolve(!expired && active() && image.width > 0 && image.height > 0) }
-					finally { image.release() }
-				} catch { resolve(false) }
-				finally {
-					clearTimeout(timer)
-					running--
-					waiting.shift()?.()
-				}
-			})()
-		}
-		if (running < 2) run()
-		else waiting.push(run)
-	})
-}
+import { verifyArtworkImage as verifyImage } from './artworkImage'
 
 const jobs = new Map<string, symbol>()
 const headKey = (list: IMusic.PlayList) => JSON.stringify([list.remoteBinding?.platform,
@@ -55,13 +26,18 @@ export async function recoverPlaylistHeadArtwork(playlistId: string, failedCover
 			if (!active()) return
 			if (song.verifiedArtwork && song.verifiedArtwork === usableArtwork(song.artwork) && !failedCovers.includes(song.verifiedArtwork)) continue
 			const revision = artworkRefreshRevision(song)
+			const started = Date.now()
+			const songActive = () => active() && artworkRefreshRevision(song) === revision && Date.now() - started < 24000
 			const failed = [...failedCovers]
 			let artwork = failed.includes(song.artwork) ? undefined : usableArtwork(song.artwork)
-			if (artwork && !await verifyImage(artwork, active)) { failed.push(artwork); artwork = undefined }
-			if (!artwork && neteaseArtworkKey(song) && active()) {
-				const detail = await repairNeteaseArtwork(song, failed, { detailOnly: true, isActive: active })
-				const candidate = detail.artwork
-				if (candidate && await verifyImage(candidate, active)) artwork = candidate
+			if (artwork && !await verifyImage(artwork, songActive)) { failed.push(artwork); artwork = undefined }
+			if (!artwork && neteaseArtworkKey(song) && songActive()) {
+				const detail = await repairNeteaseArtwork(song, failed, { detailOnly: true, isActive: songActive })
+				for (const candidate of [...new Set(detail.candidates ?? [detail.artwork])].slice(0, 16)) {
+					if (!candidate || !songActive()) break
+					if (failed.includes(candidate)) continue
+					if (await verifyImage(candidate, songActive)) { artwork = candidate; break }
+				}
 			}
 			// A failed cover is no longer verified, even if its replacement fails too.
 			// Otherwise it masks a usable later head on every subsequent promotion.

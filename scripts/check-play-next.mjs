@@ -82,6 +82,7 @@ await suite.check('actual TrackShortcutsMenu always offers play-next and dispatc
 	h.facade.addAll([a, b]); await h.facade.play(a)
 	const react = { useCallback: (fn) => fn, useMemo: (fn) => fn(), useState: (value) => [value, () => {}],
 		createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) }
+	const decoder = async () => true
 	const { TrackShortcutsMenu } = loadModule('src/components/TrackShortcutsMenu.tsx', {
 		react, 'ts-pattern': require('ts-pattern'),
 		'@/helpers/trackPlayerIndex': { __esModule: true, default: h.facade },
@@ -92,7 +93,8 @@ await suite.check('actual TrackShortcutsMenu always offers play-next and dispatc
 		'@/locales/playNext': { usePlayNextText: () => '下一首播放' },
 		'@/locales/songInformation': { useSongInformationText: () => ({ heading: '歌曲信息' }) },
 		'@/helpers/songInformation': { songInformationRoute: () => ({}) },
-		'@/helpers/neteaseArtwork': { refreshTrackArtwork: async track => { refreshed.push(track.id); return true } },
+		'@/helpers/neteaseArtwork': { refreshTrackArtwork: async (track, verify) => { assert.equal(verify, decoder); refreshed.push(track.id); return true } },
+		'@/helpers/artworkImage': { verifyArtworkImage: decoder },
 		'@/utils/imageUtils': { neteaseArtworkKey: track => track.platform === 'Netease' ? track.id : null },
 		'@/locales/artworkRefresh': { useArtworkRefreshText: () => ({ action: '重新获取封面' }) },
 		'react-native': { Alert: { alert() { throw new Error('Unexpected alert') } } },

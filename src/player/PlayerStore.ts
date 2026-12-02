@@ -2,6 +2,7 @@ import { MusicRepeatMode } from '@/helpers/types'
 import { GlobalState } from '@/utils/stateMapper'
 import { invalidatePlaybackPreparation } from './preparationInvalidation'
 import { sourceId } from './sourceIdentity'
+import type { PlaybackFailureKind } from './sourceFailure'
 
 /** 当前播放 */
 export const currentMusicStore = new GlobalState<IMusic.IMusicItem | null>(null)
@@ -44,6 +45,8 @@ export const trackSourceLoadingStore = new GlobalState<string | null>(null)
 export const playbackIntentStore = new GlobalState<'play' | 'pause' | 'stop'>('pause')
 /** Failed resolution, native error or stalled load; never inferred from duration or pause. */
 export const playbackFailureStore = new GlobalState<boolean>(false)
+/** Safe category only; provider messages may contain credentials or signed URLs. */
+export const playbackFailureReasonStore = new GlobalState<PlaybackFailureKind | null>(null)
 
 // Invalidate synchronously, even when preferences change away and back during I/O.
 function invalidateOnChange<T>(store: GlobalState<T>, key: (value: T) => string) {

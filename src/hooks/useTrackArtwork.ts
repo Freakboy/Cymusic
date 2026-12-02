@@ -33,19 +33,24 @@ export function useTrackArtwork(
 	const identity = `${visibilityKey}:${artwork ?? ''}`
 	const [state, setState] = useState<{ identity: string; uri?: string; manualKey?: string; revision?: number }>({ identity, uri: usableArtwork(artwork) })
 	const displayed = state.identity === identity || state.manualKey === visibilityKey ? state : { identity, uri: usableArtwork(artwork) }
-	const attempt = useRef({ identity, revision: artworkRefreshRevision(track ?? {}), failed: new Set<string>(), exhausted: false, retries: 0, confirmed: '' })
-	if (attempt.current.identity !== identity) attempt.current = { identity, revision: artworkRefreshRevision(track ?? {}), failed: new Set(), exhausted: false, retries: 0, confirmed: '' }
+	const attempt = useRef({ identity, key: visibilityKey, revision: artworkRefreshRevision(track ?? {}), failed: new Set<string>(), exhausted: false, retries: 0, confirmed: '' })
+	if (attempt.current.identity !== identity) {
+		// Saving a loaded candidate changes track.artwork, not the native image source.
+		// Keep its confirmation: native Image won't emit onLoad again for unchanged pixels.
+		if (attempt.current.key === visibilityKey && (displayed.manualKey === visibilityKey || artwork === attempt.current.confirmed)) attempt.current.identity = identity
+		else attempt.current = { identity, key: visibilityKey, revision: artworkRefreshRevision(track ?? {}), failed: new Set(), exhausted: false, retries: 0, confirmed: '' }
+	}
 	const confirmationRevision = displayed.revision ?? attempt.current.revision
 	const manualKey = displayed.manualKey
 	const [retry, setRetry] = useState(0)
 	const [manualRevision, setManualRevision] = useState(0)
-	const imageToken = `${identity}:${displayed.uri ?? ''}:${manualRevision}`
+	const imageToken = `${visibilityKey}:${displayed.uri ?? ''}:${manualRevision}:${confirmationRevision}`
 	const activeImage = useRef(imageToken)
 	const deadline = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 	activeImage.current = imageToken
 	useEffect(() => subscribeArtworkRefresh({ id, platform }, (uri, revision) => {
 		activeImage.current = ''
-		attempt.current = { identity, revision, failed: new Set(), exhausted: false, retries: 0, confirmed: '' }
+		attempt.current = { identity, key: visibilityKey, revision, failed: new Set(), exhausted: false, retries: 0, confirmed: '' }
 		setState({ identity, uri, manualKey: visibilityKey, revision })
 		setManualRevision(++manualRefreshSequence)
 	}), [id, platform, identity, visibilityKey])
