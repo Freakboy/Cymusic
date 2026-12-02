@@ -104,6 +104,34 @@ await check('cold-start export initializes local Config before collecting withou
 	const payload = f.helper.parseConfigBackup(f.calls.find(call => call[0] === 'write')[2])
 	assert.equal(payload.localSettings['setting.basic.maxDownload'], 4)
 })
+await check('backup restores enabled source flags and exact selected source only after confirmed apply', async () => {
+	const f = fixture()
+	f.stores.musicApiStore.setValue([source({ enabled: true }), source({ id: 'off', enabled: false }), source({ id: 'chosen', enabled: true })])
+	f.stores.musicApiSelectedStore.setValue(source({ id: 'chosen' }))
+	const json = f.helper.serializeConfigBackup()
+	const parsed = f.helper.parseConfigBackup(json)
+	assert.equal(parsed.sources[0].enabled, true)
+	assert.equal(parsed.sources[0].isSelected, false)
+	assert.equal(parsed.sources[1].enabled, false)
+	assert.equal(parsed.sources[2].isSelected, true)
+	assert.equal(f.writes.length, 0)
+	await f.helper.applyConfigBackup(parsed, 'busy')
+	assert.equal(f.stores.musicApiSelectedStore.getValue().id, 'chosen')
+	assert.equal(f.persisted.get('music.selectedMusicApi').id, 'chosen')
+	assert.equal(f.stores.musicApiStore.getValue()[1].enabled, false)
+	assert.equal(f.stores.musicApiSelectedStore.getValue().getMusicUrl, undefined)
+})
+
+await check('export before source stores hydrate preserves persisted selection and enablement', () => {
+	const f = fixture()
+	f.stores.musicApiStore.setValue(null)
+	f.stores.musicApiSelectedStore.setValue(null)
+	f.persisted.set('music.musicApi', [source({ enabled: true }), source({ id: 'off', enabled: false })])
+	const result = f.helper.parseConfigBackup(f.helper.serializeConfigBackup())
+	assert.equal(result.sources[0].isSelected, true)
+	assert.equal(result.sources[1].enabled, false)
+	assert.equal(f.writes.length, 0)
+})
 
 await check('real Config.setup empty/default payload and persisted lyric size index export successfully', async () => {
 	const { default: config } = loadModule('src/store/config.ts', {
@@ -204,7 +232,7 @@ await check('export whitelists both settings stores; excludes runtime, URLs, hea
 	assert.equal(result.playlists[0].coverImg, '')
 	assert.deepEqual(result.playlists[0].remoteBinding.remoteSongKeys, ['Netease:2010', 'QQ:2010'])
 	assert.equal(result.sources[0].script, 'const apiKey = "PRIVATE_KEY";')
-	for (const value of ['SECRET', 'file://', 'getMusicUrl', 'enabled', 'isSelected', 'downloadPath', 'webdav',
+	for (const value of ['SECRET', 'file://', 'getMusicUrl', 'downloadPath', 'webdav',
 		'autoPlayWhenAppStart', 'music.progress', 'music.play-list', 'music.musicItem', 'status']) assert.ok(!json.includes(value), value)
 	assert.equal(f.writes.length, 0)
 	assert.ok(f.helper.parseConfigBackup(json))
@@ -234,7 +262,9 @@ await check('schema/version, unknown keys, pollution keys and wrong scalar types
 		backup({ localSettings: { 'setting.basic.autoPlayWhenAppStart': true } }),
 		backup({ localSettings: { 'setting.lyric.fontSize': '22' } }),
 		backup({ settings: JSON.parse('{"__proto__":{"polluted":true}}') }),
-		backup({ sources: [source({ enabled: true })] }), backup({ sources: [source({ script: {} })] }),
+		backup({ sources: [source({ enabled: 'true' })] }), backup({ sources: [source({ script: {} })] }),
+		backup({ sources: [source({ enabled: false, isSelected: true })] }),
+		backup({ sources: [source({ enabled: true, isSelected: true }), source({ id: 'two', enabled: true, isSelected: true })] }),
 		backup({ sources: [source({ scriptType: 'unknown' })] }),
 		backup({ favorites: [track({ url: 'https://stream.test' })] }),
 		backup({ favorites: [track({ id: 'file:///private/song.mp3' })] }),
@@ -269,7 +299,7 @@ await check('byte, collection, metadata and script limits are enforced, with a b
 	assert.equal(f.helper.parseConfigBackup(JSON.stringify(backup({ playlists: [list({ songs: Array(2000).fill(track()) })] }))).playlists[0].songs.length, 2000)
 })
 
-await check('confirmed apply replaces collections, synchronizes both storage systems, disables sources, leaves queue/current/local untouched', async () => {
+await check('confirmed legacy apply synchronizes both stores, disables sources without saved flags and leaves queue/current/local untouched', async () => {
 	const f = fixture()
 	const queue = f.persisted.get('music.play-list')
 	const current = f.persisted.get('music.musicItem')
@@ -424,7 +454,7 @@ await check('settings UI keeps two grouped rows, explicit destructive preview co
 	assert.match(ui, /text: backupText.confirm, style: 'destructive', onPress:/)
 	assert.match(ui, /applyConfigBackup\(backup, backupText.busy\)/)
 	const texts = fs.readFileSync('src/locales/configBackup.ts', 'utf8')
-	for (const word of ['密钥', '敏感', '禁用', '不会自动播放', 'API keys', 'disabled', 'No playback or downloads']) assert.ok(texts.includes(word))
+	for (const word of ['密钥', '敏感', '禁用', '不自动播放', 'API keys', 'disabled', 'No playback or downloads']) assert.ok(texts.includes(word))
 	const helper = fs.readFileSync('src/helpers/configBackup.ts', 'utf8')
 	for (const forbidden of ['new Function', 'eval(', 'importManagedSource(', 'loadResolverSource(',
 		'setPlayList(', 'addAll(', 'download(', 'play(']) assert.ok(!helper.includes(forbidden), forbidden)

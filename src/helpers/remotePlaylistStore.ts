@@ -1,6 +1,7 @@
 import { playListsStore } from '@/player/PlayerStore'
 import PersistStatus from '@/store/PersistStatus'
 import { fetchRemotePlaylist, findBoundPlaylist, getPlaylistReference, mergeRemotePlaylist, type RemotePlaylistResult } from './userApi/remotePlaylist'
+import { recoverPlaylistHeadArtwork } from './playlistArtworkRecovery'
 
 export type PlaylistImportMode = 'update' | 'copy' | 'merge'
 
@@ -49,6 +50,8 @@ export function refreshRemotePlaylist(playlistId: string): Promise<IMusic.PlayLi
 		const result = mergeRemotePlaylist(existing, latest)
 		if (playlists.some((item) => item.id === result.id && item !== existing)) throw new Error('本地歌单 ID 已被占用')
 		save(playlists.map((item) => item.id === playlistId ? result : item))
+		// Artwork is best effort and cannot turn a successful metadata refresh into failure.
+		void recoverPlaylistHeadArtwork(result.id).catch(() => {})
 		return result
 	})()
 	refreshing.set(playlistId, task)

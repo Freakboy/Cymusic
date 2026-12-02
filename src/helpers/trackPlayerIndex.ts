@@ -66,6 +66,7 @@ import {
 	trackSkipLoadingStore,
 	trackSourceLoadingStore,
 	playbackIntentStore,
+	playbackFailureStore,
 } from '@/player/PlayerStore'
 
 import {
@@ -106,6 +107,7 @@ export {
 	trackSkipLoadingStore,
 	trackSourceLoadingStore,
 	playbackIntentStore,
+	playbackFailureStore,
 }
 
 export function useCurrentQuality() {
@@ -144,7 +146,7 @@ function clearPlaybackDeadline() {
 function watchPlaybackDeadline() {
 	if (playbackIntentStore.getValue() !== 'play' || !nativeQueue) return
 	const state = ReactNativeTrackPlayer.getPlaybackState()
-	if (state === PlaybackState.Ready || state === PlaybackState.Error) {
+	if ((state === PlaybackState.Ready && ReactNativeTrackPlayer.isPlaying()) || state === PlaybackState.Error) {
 		clearPlaybackDeadline()
 		return
 	}
@@ -154,6 +156,7 @@ function watchPlaybackDeadline() {
 		if (playbackDeadline !== timer) return
 		playbackDeadline = null
 		if (nativeQueue !== owner || playbackIntentStore.getValue() !== 'play') return
+		if (ReactNativeTrackPlayer.getPlaybackState() === PlaybackState.Ready && ReactNativeTrackPlayer.isPlaying()) return
 		// A stalled load is retryable, but does not prove that the URL is bad.
 		void failToPlay(false, false).catch((error) => logError('播放加载超时', error))
 	}, 45000)
@@ -407,6 +410,7 @@ function adoptPreparedTransition(item: MediaItem | null | undefined, index: numb
 		retirePreparedSlot()
 		retireTrackSkip()
 		trackSourceLoadingStore.setValue(null)
+		playbackFailureStore.setValue(false)
 		nativeQueue = { token: target.token, track, startedAt: Date.now(), handoffConsumed: false }
 		setCurrentMusic(track)
 		PersistStatus.set('music.musicItem', track)
@@ -623,6 +627,7 @@ async function failToPlay(retry = false, confirmed = true) {
 	const sourceToken = trackSourceLoadingStore.getValue()
 	retireTrackSkip()
 	if (!failedMusic) return
+	playbackFailureStore.setValue(true)
 	const owned = nativeQueue && isSameMediaItem(failedMusic, nativeQueue.track as IMusic.IMusicItem)
 		? nativeQueue.track : null
 	invalidateSource(failedMusic, confirmed ? owned?.url : undefined)
@@ -1314,6 +1319,7 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 		}
 
 		trackSourceLoadingToken = createTrackSourceLoadingToken(musicItem)
+		playbackFailureStore.setValue(false)
 		clearPlaybackDeadline()
 		retirePreparedSlot()
 		setCurrentStreamPriority(true)

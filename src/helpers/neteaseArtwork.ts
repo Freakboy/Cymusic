@@ -3,6 +3,7 @@ import PersistStatus from '@/store/PersistStatus'
 import { getPlayList, setPlayList } from '@/store/playList'
 import { neteaseArtworkKey, usableArtwork } from '@/utils/imageUtils'
 import { neteaseImage, normalizeNeteaseSong, requestJson } from './userApi/remotePlaylist'
+import { PLAYLIST_ARTWORK_HEAD_LIMIT, withHeadSongCover } from './playlistArtworkPolicy'
 
 export type ArtworkTrack = { id?: string | number; platform?: string; artwork?: string; verifiedArtwork?: string }
 /** A candidate is not proof of an image download. Confirm with Image.onLoad. */
@@ -107,7 +108,7 @@ function detailArtwork(id: string, isActive: () => boolean = () => true): Promis
 	return task
 }
 
-/** Call only for a visible/current track. Detail can race local CDN recovery after first failure. */
+/** Visible/current recovery or bounded head recovery after explicit refresh; never a full-list crawl. */
 export async function repairNeteaseArtwork(
 	track: ArtworkTrack,
 	failed: readonly string[] = [],
@@ -137,7 +138,13 @@ let persistTimer: ReturnType<typeof setTimeout> | undefined
 /** Enqueue only artwork confirmed by Image.onLoad (or a verified image response). */
 export function updateTrackArtwork(track: ArtworkTrack, artwork: string): void {
 	const key = neteaseArtworkKey(track)
-	if (!key || !usableArtwork(artwork) || (track.artwork === artwork && track.verifiedArtwork === artwork)) return
+	if (!key || !usableArtwork(artwork)) return
+	if (track.artwork === artwork && track.verifiedArtwork === artwork) {
+		const lists = playListsStore.getValue() ?? PersistStatus.get('music.playLists') ?? []
+		// A manual confirmation can still promote an already-verified head image.
+		if (!lists.some(list => list.songs.slice(0, PLAYLIST_ARTWORK_HEAD_LIMIT)
+			.some(song => neteaseArtworkKey(song) === key) && withHeadSongCover(list) !== list)) return
+	}
 	updates.set(key, { artwork, previousVerified: track.verifiedArtwork, previousArtwork: track.artwork })
 	if (persistTimer === undefined) persistTimer = setTimeout(flushTrackArtworkUpdates, 250)
 }
@@ -165,7 +172,9 @@ export function flushTrackArtworkUpdates(): void {
 	const lists = playListsStore.getValue() ?? PersistStatus.get('music.playLists') ?? []
 	const next = lists.map(list => {
 		const songs = patchList(list.songs)
-		return songs === list.songs ? list : { ...list, songs }
+		const headAffected = songs.slice(0, PLAYLIST_ARTWORK_HEAD_LIMIT).some(song => batch.has(neteaseArtworkKey(song) ?? ''))
+		const next = songs === list.songs ? list : { ...list, songs }
+		return headAffected ? withHeadSongCover(next) : next
 	})
 	if (next.some((list, index) => list !== lists[index])) {
 		playListsStore.setValue(next)

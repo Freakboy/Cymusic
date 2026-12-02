@@ -119,6 +119,7 @@ export function createFixture() {
 			'trackSkipLoadingStore',
 			'trackSourceLoadingStore',
 			'playbackIntentStore',
+			'playbackFailureStore',
 		]
 		const stores = Object.fromEntries(storeNames.map((name) => [name, state()]))
 		stores.qualityStore.setValue('128k')

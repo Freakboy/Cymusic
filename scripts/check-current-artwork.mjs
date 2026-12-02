@@ -45,6 +45,7 @@ function artworkBatch(h) {
 			h.persistence.set('music.play-list', tracks)
 		} },
 		'@/utils/imageUtils': h.load('src/utils/imageUtils.ts'), './userApi/remotePlaylist': {},
+		'./playlistArtworkPolicy': h.load('src/helpers/playlistArtworkPolicy.ts'),
 	}, { ...clock, URL })
 	return { ...helper, clock }
 }

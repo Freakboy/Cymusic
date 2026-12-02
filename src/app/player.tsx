@@ -1,6 +1,7 @@
 import Lyric from '@/components/lyric'
 import { MovingText } from '@/components/MovingText'
 import { PlayerControls } from '@/components/PlayerControls'
+import { PlaybackStatus } from '@/components/PlaybackStatus'
 import { PlayerProgressBar } from '@/components/PlayerProgressbar'
 import { PlayerRepeatToggle } from '@/components/PlayerRepeatToggle'
 import { PlayerVolumeBar } from '@/components/PlayerVolumeBar'
@@ -655,6 +656,7 @@ const PlayerScreenContent = () => {
 								</View>
 
 								<PlayerProgressBar style={{ marginTop: compact ? 18 : 24 }} />
+								<PlaybackStatus />
 
 								<PlayerControls style={{ marginTop: compact ? 20 : 28 }} />
 							</View>

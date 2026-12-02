@@ -31,6 +31,7 @@ function fixture(responses = [], initial = []) {
 		'@/player/PlayerStore': { playListsStore: { getValue: () => playlists, setValue: (value) => { playlists = value } } },
 		'@/store/PersistStatus': { set: (key, value) => { assert.equal(key, 'music.playLists'); writes.push(value) } },
 		'./userApi/remotePlaylist': remote,
+		'./playlistArtworkRecovery': { recoverPlaylistHeadArtwork: async () => {} },
 	})
 	return { ...remote, ...store, clock, calls, writes, get playlists() { return playlists }, set playlists(value) { playlists = value } }
 }

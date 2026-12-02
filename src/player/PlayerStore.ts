@@ -42,6 +42,8 @@ export const trackSkipLoadingStore = new GlobalState<'next' | 'previous' | null>
 export const trackSourceLoadingStore = new GlobalState<string | null>(null)
 /** User transport intent; v5 readiness/output do not expose pending play intent. */
 export const playbackIntentStore = new GlobalState<'play' | 'pause' | 'stop'>('pause')
+/** Failed resolution, native error or stalled load; never inferred from duration or pause. */
+export const playbackFailureStore = new GlobalState<boolean>(false)
 
 // Invalidate synchronously, even when preferences change away and back during I/O.
 function invalidateOnChange<T>(store: GlobalState<T>, key: (value: T) => string) {

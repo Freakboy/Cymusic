@@ -47,6 +47,33 @@ function tracksList(h, id, queueId = 'owned') {
 	return { click: () => row.props.onTrackSelect(current), navigation, queueChanges }
 }
 
+await suite.check('actual player status shows resolving, loading, failed/retry and paused without treating zero duration as failure', async () => {
+	const h = runtime(), labels = { resolving: 'Resolving', loading: 'Loading', failed: 'Failed; retry', paused: 'Paused' }
+	const react = { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) }
+	const { PlaybackStatus } = loadModule('src/components/PlaybackStatus.tsx', {
+		'react-native': { ActivityIndicator: 'Spinner', Pressable: 'Pressable', Text: 'Text', View: 'View' },
+		'@rntp/player': { PlaybackState: { Buffering: 'buffering' }, useIsPlaying: () => h.player.isPlaying(), usePlaybackState: () => h.player.state },
+		'@/helpers/trackPlayerIndex': h.load('src/helpers/trackPlayerIndex.ts'),
+		'@/hooks/useAppTheme': { useThemeColors: () => ({}) },
+		'@/locales/playbackStatus': { usePlaybackStatusText: () => labels },
+	}, { React: react })
+	const nodes = node => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(nodes)]
+	const pending = deferred(); h.source.getMusicUrl = () => pending.promise
+	const playing = h.facade.play(song(undefined, { duration: 0 })); await flush()
+	assert(nodes(PlaybackStatus()).some(node => node.type === 'Text' && node.props.children[0] === labels.resolving))
+	pending.resolve('https://audio.test/live'); await playing
+	h.player.isPlaying = () => false
+	assert(nodes(PlaybackStatus()).some(node => node.type === 'Text' && node.props.children[0] === labels.loading))
+	h.stores.playbackFailureStore.setValue(true)
+	const retry = nodes(PlaybackStatus()).find(node => node.type === 'Pressable')
+	assert.equal(retry.props.disabled, false)
+	let retries = 0
+	h.facade.retryCurrentTrack = () => { retries++; return Promise.resolve() }
+	retry.props.onPress(); assert.equal(retries, 1)
+	h.stores.playbackFailureStore.setValue(false); h.facade.pause()
+	assert(nodes(PlaybackStatus()).some(node => node.type === 'Text' && node.props.children[0] === labels.paused))
+})
+
 await suite.check('actual TracksList retries failed/error/timeout current before navigation without replacing either queue', async () => {
 	for (const id of ['owned', 'other-list']) {
 		for (const failure of ['resolve', 'native', 'timeout']) {
@@ -288,6 +315,30 @@ await suite.check('zero duration Ready/live and paused resume preserve source; h
 	assert.equal(calls, 1); assert.equal(h.player.progress.duration, 0)
 	h.player.emit(h.player.Event.PlaybackStateChanged, { state: 'ready' })
 	assert.equal(h.player.queue.length, 2)
+})
+
+await suite.check('Ready without audio output gets a bounded failure status; retry advertises resolving and stale A cannot fail B', async () => {
+	const h = runtime(); await h.setup()
+	h.source.getMusicUrl = async () => 'https://audio.test/silent.mp3'
+	await h.facade.play(song())
+	h.player.state = 'ready'; h.player.playing = false
+	// Native can be Ready while output never actually starts.
+	h.player.isPlaying = () => false
+	h.player.emit(h.player.Event.IsPlayingChanged, { isPlaying: false })
+	const timer = h.calls.timers.findLast(timer => timer.delay === 45000)
+	assert(timer, 'Ready with no output must not disable the loading deadline')
+	await timer.callback(); await flush()
+	assert.equal(h.facade.isCurrentTrackRetryable(), true)
+	assert.equal(h.stores.playbackFailureStore.getValue(), true)
+	const pending = deferred()
+	h.source.getMusicUrl = () => pending.promise
+	const retry = h.facade.retryCurrentTrack()
+	await new Promise(setImmediate)
+	assert.equal(h.stores.playbackFailureStore.getValue(), false)
+	assert.notEqual(h.stores.trackSourceLoadingStore.getValue(), null)
+	await h.facade.play(song('b', { url: 'https://audio.test/b.mp3' }))
+	pending.reject(new Error('late a failure')); await retry
+	assert.equal(h.stores.playbackFailureStore.getValue(), false)
 })
 
 await suite.check('buffering deadline releases failed load without condemning URL; explicit retry can use it again', async () => {

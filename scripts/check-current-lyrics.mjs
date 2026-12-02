@@ -141,6 +141,109 @@ function officialPlatform(initialReply) {
 	return { myGetLyric, calls, clock, setReply: (value) => { reply = value } }
 }
 
+// Render before and after passive effects: raw lyrics and request status can be
+// ready one render before the real manager has published its parsed rows.
+function lyricView(h) {
+	const effects = []
+	class State {
+		constructor(value) { this.value = value }
+		getValue = () => this.value
+		setValue = value => { this.value = value }
+		useValue = () => this.value
+	}
+	const playerModule = { __esModule: true, default: h.facade, ...h.stores }
+	const manager = loadModule('src/helpers/lyricManager.ts', {
+		'@/store/PersistStatus': h.persistence,
+		'@/utils/mediaItem': { isSameMediaItem: (a, b) => !!a && !!b && a.platform === b.platform && a.id === b.id },
+		'@/utils/stateMapper': { GlobalState: State },
+		'@/utils/lrcParser': h.load('src/utils/lrcParser.ts'),
+		'@rntp/player': h.player, './trackPlayerIndex': playerModule,
+	}).default
+	const react = {
+		createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+		useMemo: fn => fn(), useCallback: fn => fn, useRef: value => ({ current: value }),
+		useState: value => [value, () => {}], useEffect: fn => effects.push(fn),
+	}
+	const Lyric = loadModule('src/components/lyric/index.tsx', {
+		react,
+		'react-native': { StyleSheet: { create: value => value }, useWindowDimensions: () => ({ width: 390, fontScale: 1 }),
+			View: 'View', Text: 'Text', Pressable: 'Pressable', ActivityIndicator: 'Spinner' },
+		'@/constants/tokens': {}, '@/hooks/useAppTheme': { useThemeColors: () => ({}) },
+		'@/helpers/lyricManager': manager, '@/helpers/trackPlayerIndex': playerModule,
+		'@/hooks/useDelayFalsy': () => [undefined, () => {}],
+		'@/store/PersistStatus': { useValue: (_, fallback) => fallback },
+		'@/locales/commentsFeature': { t: key => key }, '@/utils/delay': async () => {},
+		'@/utils/trackUtils': { musicIsPaused: () => true }, '@rntp/player': { useIsPlaying: () => false },
+		'react-native-gesture-handler': { FlatList: 'FlatList' }, '../../utils/rpx': value => value / 2,
+		'./lyricItem': 'LyricItem',
+	}).default
+	const nodes = tree => !tree || typeof tree !== 'object' ? [] : [tree, ...[tree.props?.children].flat(Infinity).flatMap(nodes)]
+	return {
+		render: () => nodes(Lyric({})),
+		commit: () => { for (const effect of effects.splice(0)) effect() },
+	}
+}
+
+await suite.check('slow source and platform lyrics never flash not-collected between raw arrival and parsed rows', async () => {
+	for (const owner of ['source', 'platform']) {
+		const h = runtime(), pending = deferred(), view = lyricView(h)
+		if (owner === 'source') h.setSource(() => pending.promise)
+		else { h.setSource(async () => null); h.setPlatform(() => pending.promise) }
+		await h.play()
+		const loading = view.render()
+		assert(loading.some(node => node.type === 'Spinner'), owner)
+		view.commit()
+		pending.resolve({ lyric: '[00:18]Late first line', tlyric: '[00:18]Translation' })
+		await flush()
+		assert.equal(h.stores.lyricsStatusStore.getValue().status, 'available', owner)
+		const arriving = view.render()
+		assert(!arriving.some(node => node.type === 'Text' && node.props.children.includes('commentsFeature.lyricsUnavailable')),
+			`${owner}: a ready raw lyric is not an uncollected song while the parser effect is pending`)
+		assert(arriving.some(node => node.type === 'Spinner' || node.type === 'FlatList'), owner)
+		view.commit()
+		const ready = view.render().find(node => node.type === 'FlatList')
+		assert(ready, owner)
+		assert.equal(ready.props.data[0].lrc, 'Late first line')
+	}
+})
+
+await suite.check('pending platform fallback remains loading but explicit terminal results still show distinct messages', async () => {
+	for (const [status, key] of [['unavailable', 'lyricsUnavailable'], ['instrumental', 'lyricsInstrumental'], ['error', 'lyricsFailed']]) {
+		const h = runtime(), pending = deferred(), view = lyricView(h)
+		h.setSource(async () => null)
+		h.setPlatform(() => pending.promise)
+		await h.play()
+		assert(view.render().some(node => node.type === 'Spinner'))
+		view.commit()
+		pending.resolve({ lyric: '', tlyric: '', status, retryable: status === 'error' })
+		await flush()
+		const settled = view.render()
+		assert(!settled.some(node => node.type === 'Spinner'), status)
+		assert(settled.some(node => node.type === 'Text' && node.props.children.includes(`commentsFeature.${key}`)), status)
+		assert.equal(settled.some(node => node.type === 'Pressable'), status === 'error')
+	}
+})
+
+await suite.check('a ready source original stays readable while a slow translation supplement is still pending', async () => {
+	const h = runtime(), pending = deferred(), view = lyricView(h)
+	const original = '[00:18]Source first line'
+	h.setSource(async () => ({ lyric: original }))
+	h.setPlatform(() => pending.promise)
+	await h.play()
+	assert.equal(h.platformCalls.length, 1)
+	const arriving = view.render()
+	assert(!arriving.some(node => node.type === 'Text' && node.props.children.includes('commentsFeature.lyricsUnavailable')))
+	view.commit()
+	assert(view.render().some(node => node.type === 'FlatList'))
+	pending.resolve({ lyric: '', status: 'unavailable' })
+	await flush()
+	view.commit()
+	const ready = view.render()
+	assert(ready.some(node => node.type === 'FlatList'))
+	assert(!ready.some(node => node.type === 'Spinner'))
+	assert.equal(h.stores.nowLyricState.getValue(), original)
+})
+
 await suite.check('real platform facade preserves original NetEase IDs and distinct terminal states across aliases', async () => {
 	for (const platform of ['Netease', 'wy', 'netease', '163']) {
 		for (const [reply, status, lyric] of [

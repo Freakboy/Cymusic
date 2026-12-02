@@ -46,6 +46,7 @@ function fixture(fetcher = async () => ({ code: 200, songs: [{ id: 2010, al: {},
 		'@/store/PersistStatus': { get: key => stored.get(key), set: (key, value) => { stored.set(key, value); writes.push({ key, value }) } },
 		'@/store/playList': { getPlayList: () => queue, setPlayList: value => { queue = value; writes.push({ key: 'music.play-list', value }) } },
 		'@/utils/imageUtils': images, './userApi/remotePlaylist': remote,
+		'./playlistArtworkPolicy': loadModule('src/helpers/playlistArtworkPolicy.ts', { '@/utils/imageUtils': images }),
 	}, { URL, ...clock, Date: { now: () => clock.now } })
 	return { helper, remote, clock, calls, writes, stores, stored, get queue() { return queue }, set queue(value) { queue = value } }
 }
@@ -72,6 +73,24 @@ await check('manual artwork refresh bypasses detail cache, notifies matching mou
 	assert.equal(await f.helper.refreshTrackArtwork(track()), false)
 	assert.equal(f.calls.length, 2, 'Unbound/hidden requests do not start network')
 	assert.equal(await f.helper.refreshTrackArtwork(track('2010', '', 'QQ')), false)
+})
+await check('newly confirmed head artwork becomes playlist cover, respects song order/custom covers and ignores tail songs', () => {
+	const f = fixture()
+	const top = track('2010'), second = track('2011'), tail = track('2014')
+	f.stores.playListsStore.setValue([
+		{ id: 'auto', songs: [top, second, track('2012'), tail], artwork: 'https://old/cover', coverImg: 'https://old/cover' },
+		{ id: 'custom', songs: [top], customCover: true, artwork: 'https://custom/cover', coverImg: 'https://custom/cover' },
+	])
+	f.helper.updateTrackArtwork(second, 'https://new/second.jpg')
+	f.clock.advance(250)
+	assert.equal(f.stores.playListsStore.getValue()[0].coverImg, 'https://new/second.jpg')
+	f.helper.updateTrackArtwork(top, 'https://new/top.jpg')
+	f.clock.advance(250)
+	assert.equal(f.stores.playListsStore.getValue()[0].coverImg, 'https://new/top.jpg')
+	assert.equal(f.stores.playListsStore.getValue()[1].coverImg, 'https://custom/cover')
+	f.helper.updateTrackArtwork(tail, 'https://new/tail.jpg')
+	f.clock.advance(250)
+	assert.equal(f.stores.playListsStore.getValue()[0].coverImg, 'https://new/top.jpg')
 })
 await check('CDN failures try host and exact picID hash reconstruction before detail; old bad IDs reach detail', async () => {
 	const f = fixture()
@@ -169,7 +188,7 @@ await check('confirmed repairs batch latest playlists/local/queue/current by id+
 	assert.equal(list.songs[0].localAdded, true)
 	assert.equal(list.songs[1], qq)
 	assert.equal(list.songs[2].artwork, url)
-	assert.equal(list.coverImg, 'playlist-cover')
+	assert.equal(list.coverImg, url)
 	assert.equal(f.stores.importedLocalMusicStore.getValue()[0].artwork, url)
 	assert.equal(f.stores.currentMusicStore.getValue().artwork, url)
 	assert.equal(f.queue[0].artwork, url)
@@ -177,6 +196,20 @@ await check('confirmed repairs batch latest playlists/local/queue/current by id+
 	f.helper.updateTrackArtwork(original, url)
 	f.clock.advance(250)
 	assert.equal(f.writes.length, 4, 'unchanged artwork is not rewritten')
+})
+
+await check('confirming an already verified head image promotes the cover once without rewriting unchanged songs', () => {
+	const f = fixture(), artwork = 'https://new/top.jpg'
+	const top = { ...track(), artwork, verifiedArtwork: artwork }
+	f.stores.playListsStore.setValue([{ id: 'list', coverImg: 'https://old/cover.jpg', songs: [top] }])
+	f.helper.updateTrackArtwork(top, artwork)
+	f.clock.advance(250)
+	assert.equal(f.stores.playListsStore.getValue()[0].coverImg, artwork)
+	assert.equal(f.stores.playListsStore.getValue()[0].songs[0], top)
+	assert.equal(f.writes.length, 1)
+	f.helper.updateTrackArtwork(top, artwork)
+	assert.equal(f.clock.pending, 0)
+	assert.equal(f.writes.length, 1)
 })
 
 function hookFixture(f, initial = track(), options = {}) {

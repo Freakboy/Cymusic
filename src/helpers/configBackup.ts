@@ -237,15 +237,17 @@ function normalize(value: unknown, strict: boolean): ConfigBackup {
 	})
 	const sources = array(raw.sources, CONFIG_BACKUP_LIMITS.sources).map(value => {
 		const item = object(value)
-		keys(item, ['id', 'name', 'author', 'version', 'script', 'scriptType', 'srcUrl', 'importUrl'], strict)
+		keys(item, ['id', 'name', 'author', 'version', 'script', 'scriptType', 'srcUrl', 'importUrl', 'enabled', 'isSelected'], strict)
 		if (item.scriptType !== undefined && !['cymusic', 'lxmusic'].includes(String(item.scriptType))) invalid()
 		const script = text(item.script, CONFIG_BACKUP_LIMITS.script)
 		if (!script.trim() || utf8Bytes(script) > CONFIG_BACKUP_LIMITS.script) invalid()
 		return { id: identifier(item.id), name: text(item.name), author: text(item.author), version: text(item.version),
 			script, scriptType: item.scriptType as 'cymusic' | 'lxmusic' | undefined,
 			srcUrl: http(item.srcUrl, strict), importUrl: http(item.importUrl, strict),
-			enabled: false, isSelected: false, getMusicUrl: undefined }
+			enabled: item.enabled === undefined ? false : boolean(item.enabled),
+			isSelected: item.isSelected === undefined ? false : boolean(item.isSelected), getMusicUrl: undefined }
 	})
+	if (sources.filter(source => source.isSelected).length > 1 || sources.some(source => source.isSelected && !source.enabled)) invalid()
 	for (const items of [playlists, sources]) if (new Set(items.map(item => item.id)).size !== items.length) invalid()
 	return { schema: CONFIG_BACKUP_SCHEMA, version: 1, settings, localSettings, sources, playlists, favorites: tracks(raw.favorites) }
 }
@@ -259,7 +261,7 @@ export function parseConfigBackup(json: string): ConfigBackup {
 function portable(backup: ConfigBackup) {
 	return { ...backup, sources: backup.sources.map(source => ({ id: source.id, name: source.name,
 		author: source.author, version: source.version, script: source.script, scriptType: source.scriptType,
-		srcUrl: source.srcUrl, importUrl: source.importUrl })) }
+		srcUrl: source.srcUrl, importUrl: source.importUrl, enabled: source.enabled, isSelected: source.isSelected })) }
 }
 export function serializeConfigBackup(): string {
 	let stage: ConfigBackupExportStage = 'collect'
@@ -276,8 +278,13 @@ export function serializeConfigBackup(): string {
 		if (value !== undefined && value !== null) localSettings[key] =
 			key === 'setting.basic.maxDownload' && typeof value === 'string' ? Number(value) : value as string | number | boolean
 	}
+	const liveSources = stores.musicApiStore.getValue()
+	const selected = stores.musicApiSelectedStore.getValue()
+		?? (liveSources == null ? PersistStatus.get('music.selectedMusicApi') : null)
+	const sources = liveSources ?? PersistStatus.get('music.musicApi') ?? []
 	const backup = normalize({ schema: CONFIG_BACKUP_SCHEMA, version: 1, settings, localSettings,
-		sources: stores.musicApiStore.getValue() ?? PersistStatus.get('music.musicApi') ?? [],
+		sources: sources.map(source => ({ ...source, enabled: source.enabled !== false,
+			isSelected: source.enabled !== false && source.id === selected?.id })),
 		playlists: stores.playListsStore.getValue() ?? PersistStatus.get('music.playLists') ?? [],
 		favorites: useLibraryStore.getState().favorites }, false)
 	stage = 'validate'
@@ -302,6 +309,7 @@ export async function applyConfigBackup(input: ConfigBackup, busyMessage: string
 		const oldConfig = Config.get()
 		if (oldConfig === null) throw new Error('Configuration is not initialized')
 		const nextConfig = JSON.parse(JSON.stringify(oldConfig))
+		const selected = backup.sources.find(source => source.isSelected) ?? null
 		for (const [key, value] of Object.entries(backup.localSettings)) {
 			const parts = key.split('.')
 			let parent = nextConfig
@@ -310,7 +318,7 @@ export async function applyConfigBackup(input: ConfigBackup, busyMessage: string
 		}
 		const entries: [Parameters<typeof PersistStatus.set>[0], any][] = [
 			...Object.entries(backup.settings) as [SettingKey, string | number | boolean][],
-			['music.musicApi', backup.sources], ['music.selectedMusicApi', undefined],
+			['music.musicApi', backup.sources], ['music.selectedMusicApi', selected ?? undefined],
 			['music.playLists', backup.playlists], ['music.favorites', backup.favorites],
 		]
 		const previous = entries.map(([key]) => [key, PersistStatus.get(key) ?? undefined] as const)
@@ -324,9 +332,9 @@ export async function applyConfigBackup(input: ConfigBackup, busyMessage: string
 			for (const [key, value] of previous) PersistStatus.set(key, value)
 			throw error
 		}
-		stores.musicApiSelectedStore.setValue(null)
 		releaseResolverRuntime()
 		stores.musicApiStore.setValue(backup.sources)
+		stores.musicApiSelectedStore.setValue(selected)
 		stores.playListsStore.setValue(backup.playlists)
 		useLibraryStore.setState({ favorites: backup.favorites })
 		const prefs = backup.settings

@@ -195,10 +195,11 @@ await suite.check('phone scroll targets the highlighted row and tap seeks to its
 	const lyrics = parser.getLyric(), effects = [], scrolls = [], seeks = []
 	const current = parser.getPosition(17).lrc
 	const lyricState = { lyrics, meta: parser.getMeta() }
+	let viewportHeight = 0
 	const react = {
 		createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
 		useMemo: (fn) => fn(), useCallback: (fn) => fn, useRef: (value) => ({ current: value }),
-		useState: (value) => [value, () => {}], useEffect: (fn) => effects.push(fn),
+		useState: () => [viewportHeight, value => { viewportHeight = value }], useEffect: (fn) => effects.push(fn),
 	}
 	const Lyric = loadModule('src/components/lyric/index.tsx', {
 		react,
@@ -219,18 +220,23 @@ await suite.check('phone scroll targets the highlighted row and tap seeks to its
 		'react-native-gesture-handler': { FlatList: 'FlatList' }, '../../utils/rpx': (value) => value,
 		'./lyricItem': 'LyricItem',
 	}).default
-	const tree = Lyric({})
 	const find = (node) => {
 		if (!node || typeof node !== 'object') return undefined
 		if (node.type === 'FlatList') return node
 		return node.props?.children?.flat(Infinity).map(find).find(Boolean)
 	}
-	const list = find(tree)
+	let list = find(Lyric({}))
 	assert(list)
 	list.props.ref({ scrollToIndex: (options) => scrolls.push(options) })
-	for (const effect of effects) effect()
+	for (const effect of effects.splice(0)) effect()
+	assert.equal(scrolls.length, 0, 'Wait for the actual list viewport, including when opening mid-song')
+	list.props.onLayout({ nativeEvent: { layout: { width: 400, height: 320 } } })
+	list = find(Lyric({}))
+	list.props.ref({ scrollToIndex: (options) => scrolls.push(options) })
+	for (const effect of effects.splice(0)) effect()
 	assert.equal(scrolls.at(-1).index, current.index)
-	assert.equal(scrolls.at(-1).viewPosition, 0.5)
+	assert.equal(scrolls.at(-1).viewPosition, 0.38)
+	assert.equal(scrolls.at(-1).animated, false)
 	for (let index = 0; index < lyrics.length; index++) {
 		const row = list.props.renderItem({ item: lyrics[index], index })
 		assert.equal(row.props.highlight, index === current.index)
@@ -246,6 +252,7 @@ await suite.check('lyric UI renders distinct empty states and only explicit retr
 	const react = {
 		createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
 		useMemo: (fn) => fn(), useCallback: (fn) => fn, useRef: (value) => ({ current: value }),
+		useState: value => [value, () => {}],
 		useEffect: (fn) => effects.push(fn),
 	}
 	const Lyric = loadModule('src/components/lyric/index.tsx', {
