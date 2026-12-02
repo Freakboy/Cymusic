@@ -531,7 +531,7 @@ await check('application setup is once per runtime and configures hybrid busines
 	useSetupTrackPlayer({ onLoad: () => loaded++ })
 	useSetupTrackPlayer({ onLoad: () => loaded++ })
 	const cleanups = h.effects.splice(0).map((effect) => effect())
-	await flush()
+	for (let i = 0; i < 5 && loaded !== 2; i++) await flush()
 	assert.equal(loaded, 2)
 	assert.equal(h.count('setup'), 1)
 	assert.deepEqual(h.calls.player.find(([name]) => name === 'setup')[1], {

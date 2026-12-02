@@ -251,6 +251,12 @@ export function createFixture() {
 			},
 		}
 		const eventListeners = new Map()
+		const appStateListeners = new Set()
+		const appState = {
+			currentState: 'active',
+			addEventListener: (_event, listener) => { appStateListeners.add(listener); return { remove: () => appStateListeners.delete(listener) } },
+			emit: state => { appState.currentState = state; for (const listener of appStateListeners) listener(state) },
+		}
 		const nativeProjection = (track) => track && ({
 			...track,
 			url: typeof track.url === 'object' ? track.url.uri : track.url,
@@ -413,7 +419,7 @@ export function createFixture() {
 			'react-native': {
 				Platform: { OS: 'ios' },
 				Alert: { alert: (...args) => calls.alerts.push(args) },
-				AppState: { currentState: 'active' },
+				AppState: appState,
 				Image: { resolveAssetSource: () => ({ uri: 'fixture://fake-audio.mp3' }) },
 			},
 			'@/helpers/userApi/getMusicSource': { myGetLyric: async () => ({ lyric: 'fixture' }) },
@@ -501,6 +507,7 @@ export function createFixture() {
 			persistence,
 			nativeFs,
 			player,
+			appState,
 			cache,
 			load,
 			progressListeners,

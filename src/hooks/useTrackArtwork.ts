@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useFlashListContext } from '@shopify/flash-list'
 import { unknownTrackImageUri } from '@/constants/images'
-import { ArtworkTrack, repairNeteaseArtwork, updateTrackArtwork, subscribeArtworkRefresh } from '@/helpers/neteaseArtwork'
+import { ArtworkTrack, repairNeteaseArtwork, updateTrackArtwork, subscribeArtworkRefresh, artworkRefreshRevision } from '@/helpers/neteaseArtwork'
 import { getFullArtwork, getThumbnailArtwork, neteaseArtworkKey, usableArtwork } from '@/utils/imageUtils'
 
 let manualRefreshSequence = Date.now()
@@ -31,22 +31,24 @@ export function useTrackArtwork(
 	const [visibility, setVisibility] = useState({ key: visibilityKey, value: false })
 	const visible = !!track && (current || (visibility.key === visibilityKey && visibility.value))
 	const identity = `${visibilityKey}:${artwork ?? ''}`
-	const [state, setState] = useState({ identity, uri: usableArtwork(artwork) })
-	const displayed = state.identity === identity ? state : { identity, uri: usableArtwork(artwork) }
-	const attempt = useRef({ identity, failed: new Set<string>(), exhausted: false, retries: 0, confirmed: '' })
-	if (attempt.current.identity !== identity) attempt.current = { identity, failed: new Set(), exhausted: false, retries: 0, confirmed: '' }
+	const [state, setState] = useState<{ identity: string; uri?: string; manualKey?: string; revision?: number }>({ identity, uri: usableArtwork(artwork) })
+	const displayed = state.identity === identity || state.manualKey === visibilityKey ? state : { identity, uri: usableArtwork(artwork) }
+	const attempt = useRef({ identity, revision: artworkRefreshRevision(track ?? {}), failed: new Set<string>(), exhausted: false, retries: 0, confirmed: '' })
+	if (attempt.current.identity !== identity) attempt.current = { identity, revision: artworkRefreshRevision(track ?? {}), failed: new Set(), exhausted: false, retries: 0, confirmed: '' }
+	const confirmationRevision = displayed.revision ?? attempt.current.revision
+	const manualKey = displayed.manualKey
 	const [retry, setRetry] = useState(0)
 	const [manualRevision, setManualRevision] = useState(0)
 	const imageToken = `${identity}:${displayed.uri ?? ''}:${manualRevision}`
 	const activeImage = useRef(imageToken)
 	const deadline = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 	activeImage.current = imageToken
-	useEffect(() => subscribeArtworkRefresh({ id, platform }, uri => {
+	useEffect(() => subscribeArtworkRefresh({ id, platform }, (uri, revision) => {
 		activeImage.current = ''
-		attempt.current = { identity, failed: new Set(), exhausted: false, retries: 0, confirmed: '' }
-		setState({ identity, uri })
+		attempt.current = { identity, revision, failed: new Set(), exhausted: false, retries: 0, confirmed: '' }
+		setState({ identity, uri, manualKey: visibilityKey, revision })
 		setManualRevision(++manualRefreshSequence)
-	}), [id, platform, identity])
+	}), [id, platform, identity, visibilityKey])
 	useEffect(() => {
 		activeImage.current = imageToken
 		return () => { activeImage.current = '' }
@@ -69,8 +71,8 @@ export function useTrackArtwork(
 		activeImage.current = ''
 		attempt.current.failed.add(displayed.uri)
 		if (attempt.current.confirmed === displayed.uri) attempt.current.confirmed = ''
-		setState({ identity, uri: undefined })
-	}, [displayed.uri, identity, imageToken])
+		setState({ identity, uri: undefined, manualKey, revision: confirmationRevision })
+	}, [displayed.uri, identity, imageToken, manualKey, confirmationRevision])
 	useEffect(() => {
 		if (!visible || !displayed.uri || !/^https?:/.test(displayed.uri) || !neteaseArtworkKey({ id, platform }) || attempt.current.confirmed === displayed.uri) return
 		deadline.current = setTimeout(() => {
@@ -89,10 +91,10 @@ export function useTrackArtwork(
 		void repairNeteaseArtwork({ id, platform, artwork }, [...session.failed], { detailOnly: true, isActive }).then(result => {
 			if (!isActive() || (session.confirmed && !session.failed.has(session.confirmed))) return
 			const candidate = result.candidates?.find(uri => !session.failed.has(uri))
-			if (candidate) setState({ identity, uri: candidate })
+			if (candidate) setState({ identity, uri: candidate, manualKey, revision: confirmationRevision })
 		})
 		return () => { cancelled = true }
-	}, [visible, failedImage, identity, retry, current, list, id, platform, artwork])
+	}, [visible, failedImage, identity, retry, current, list, id, platform, artwork, manualKey, confirmationRevision])
 
 	useEffect(() => {
 		const session = attempt.current
@@ -106,7 +108,7 @@ export function useTrackArtwork(
 		}).then(result => {
 			if (cancelled || attempt.current !== session) return
 			session.exhausted = !result.artwork
-			setState({ identity, uri: result.artwork || undefined })
+			setState({ identity, uri: result.artwork || undefined, manualKey, revision: confirmationRevision })
 			if (!result.artwork && result.retryable && session.retries < 2) {
 				session.retries++
 				timer = setTimeout(() => {
@@ -117,7 +119,7 @@ export function useTrackArtwork(
 			}
 		})
 		return () => { cancelled = true; if (timer !== undefined) clearTimeout(timer) }
-	}, [visible, current, list, displayed.uri, identity, id, platform, artwork, retry])
+	}, [visible, current, list, displayed.uri, identity, id, platform, artwork, retry, manualKey, confirmationRevision])
 
 	const uri = displayed.uri
 		? (options.fullSize ? getFullArtwork(displayed.uri)! : getThumbnailArtwork(displayed.uri)!)
@@ -127,12 +129,12 @@ export function useTrackArtwork(
 			? `${uri}${uri.includes('?') ? '&' : '?'}cymusicArtworkRetry=${manualRevision}` : uri },
 		onError: failImage,
 		onLoad: () => {
-			if (!track || !displayed.uri || activeImage.current !== imageToken) return
+			if (!track || !displayed.uri || activeImage.current !== imageToken || confirmationRevision !== artworkRefreshRevision(track)) return
 			clearTimeout(deadline.current)
 			deadline.current = undefined
 			if (attempt.current.confirmed !== displayed.uri) {
 				attempt.current.confirmed = displayed.uri
-				updateTrackArtwork(track, displayed.uri)
+				updateTrackArtwork(track, displayed.uri, { revision: confirmationRevision, manual: displayed.manualKey === visibilityKey })
 			}
 			if (current) options.onConfirmed?.(track, displayed.uri)
 		},

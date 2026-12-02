@@ -3,6 +3,9 @@ import { fakeClock } from './request-fixture.mjs'
 import CryptoJS from 'crypto-js'
 
 const { check, finish } = checks()
+const policy = loadModule('src/helpers/playlistArtworkPolicy.ts', {
+	'@/utils/imageUtils': loadModule('src/utils/imageUtils.ts', {}, { URL }),
+})
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const ref = (platform = 'QQ', remoteId = '42') => ({ platform, remoteId, sourceUrl: remoteId })
 const song = (id, platform = 'QQ', extra = {}) => ({ id, platform, title: id, artist: 'artist', album: '', artwork: '', duration: 1, ...extra })
@@ -14,7 +17,7 @@ function fixture(responses = [], initial = []) {
 	const calls = []
 	const writes = []
 	let playlists = initial
-	const remote = loadModule('src/helpers/userApi/remotePlaylist.ts', { 'expo/fetch': {
+	const remote = loadModule('src/helpers/userApi/remotePlaylist.ts', { '../playlistArtworkPolicy': policy, 'expo/fetch': {
 		async fetch(url, options) {
 			calls.push({ url, options })
 			const response = responses.shift()
@@ -376,6 +379,57 @@ await check('Netease batches a full ID list without depending on initial track o
 	assert.equal(result.songs.length, 402)
 	assert.deepEqual(plain(result.songs.map((item) => Number(item.id))), ids)
 	assert.equal(f.calls.length, 4)
+})
+
+await check('shared 2588-song playlist fetches in three bounded lanes with ordered progress and no writes before confirm', async () => {
+	const ids = Array.from({ length: 2588 }, (_, i) => i + 1)
+	let active = 0, maximum = 0
+	const batch = async url => {
+		maximum = Math.max(maximum, ++active)
+		await flush()
+		active--
+		const requested = JSON.parse(new URL(url).searchParams.get('ids'))
+		assert(requested.length <= 200)
+		return { ok: true, json: async () => ({ code: 200, songs: requested.reverse().map(netSong) }) }
+	}
+	const f = fixture([redirect('https://music.163.com/m/playlist?id=8933683788&userid=83595504'),
+		{ code: 200, playlist: { name: '全部收藏', trackCount: 2588, trackIds: ids.map(id => ({ id })), tracks: ids.slice(0, 10).map(netSong) } },
+		...Array(13).fill(batch)])
+	const progress = []
+	const result = await f.fetchRemotePlaylistFromInput('分享共享歌单: 全部收藏 https://163cn.tv/bkpR4pxP (@网易云音乐)', undefined,
+		{ onProgress: value => progress.push(value) })
+	assert.equal(maximum, 3)
+	assert.deepEqual(plain(result.songs.map(song => Number(song.id))), ids)
+	assert(progress.length > 2)
+	assert.equal(progress.at(-1).loaded, 2588)
+	assert.equal(progress.at(-1).total, 2588)
+	assert(progress.every((value, i) => i === 0 || value.loaded >= progress[i - 1].loaded))
+	assert.equal(f.writes.length, 0)
+})
+
+await check('a transient detail batch retries once; unavailable IDs remain explicit rather than losing playlist order', async () => {
+	const f = fixture([{ code: 200, playlist: { trackCount: 3, trackIds: [1, 2, 3].map(id => ({ id })), tracks: [netSong(1)] } },
+		new Error('offline'), { code: 200, songs: [netSong(3)] }])
+	const result = await f.fetchRemotePlaylist(ref('Netease'))
+	assert.equal(f.calls.length, 3)
+	assert.deepEqual(plain(result.songs.map(song => song.id)), ['1', '2', '3'])
+	assert.equal(result.songs[1].unavailable, true)
+	assert.equal(result.neteaseCompleteness.available, 2)
+	assert.deepEqual(plain(result.neteaseCompleteness.unavailableSongIds), ['2'])
+})
+
+await check('cancelled import aborts outstanding requests and never starts remaining batches or saves a preview', async () => {
+	const controller = new AbortController()
+	const ids = Array.from({ length: 1000 }, (_, i) => ({ id: i + 1 }))
+	const pending = (_url, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))))
+	const f = fixture([{ code: 200, playlist: { trackCount: 1000, trackIds: ids, tracks: [] } }, ...Array(5).fill(pending)])
+	const task = f.fetchRemotePlaylist(ref('Netease'), { signal: controller.signal })
+	await flush()
+	controller.abort()
+	await assert.rejects(task, /取消|aborted/)
+	assert(f.calls.length <= 4)
+	assert.equal(f.writes.length, 0)
+	assert.equal(f.clock.pending, 0)
 })
 
 await check('Netease import uses the latest HTTPS playlist cover in both artwork fields', async () => {
@@ -783,5 +837,65 @@ await check('song metadata merge preserves usable legacy covers only when latest
 	assert.equal(merged.songs[0].artwork, verified)
 	assert.equal(merged.songs[0].verifiedArtwork, verified)
 })
+
+await check('failed detail batches keep older valid metadata and every inventory slot; successful omissions remain unavailable', async () => {
+	for (const failed of [true, false]) {
+		const old = song('2', 'Netease', { title: 'saved title', artist: 'saved artist', album: 'saved album', duration: 99,
+			artwork: 'https://saved/2.jpg', localAdded: true })
+		const original = { id: 'remote:Netease:42', songs: [old], remoteBinding: { ...ref('Netease'), remoteSongKeys: ['Netease:2'] } }
+		const f = fixture([{ code: 200, playlist: { trackCount: 3, trackIds: [1, 2, 3].map(id => ({ id })), tracks: [netSong(1)] } },
+			...(failed ? [new Error('offline'), new Error('offline')] : [{ code: 200, songs: [] }])], [original])
+		const result = await f.refreshRemotePlaylist(original.id)
+		assert.deepEqual(plain(result.songs.map(song => song.id)), ['1', '2', '3'])
+		const kept = result.songs[1]
+		for (const field of ['title', 'artist', 'album', 'duration', 'localAdded']) assert.equal(kept[field], old[field])
+		assert.equal(!!kept.unavailable, !failed)
+		assert.equal(result.songs[2].unavailable, true)
+		assert.deepEqual(plain(result.neteaseCompleteness.failedSongIds), failed ? ['2', '3'] : [])
+	}
+})
+await check('a promoted verified head cover survives refresh and reimport without changing explicit custom-cover refresh semantics', () => {
+	const f = fixture(), artwork = 'https://manual/head.jpg'
+	const head = song('1', 'Netease', { artwork, verifiedArtwork: artwork })
+	const original = { id: 'remote:Netease:42', artwork, coverImg: artwork, songs: [head], remoteBinding: { ...ref('Netease'), remoteSongKeys: ['Netease:1'] } }
+	f.playlists = [original]
+	const latest = { ...original, artwork: 'https://remote/list.jpg', coverImg: 'https://remote/list.jpg', songs: [song('1', 'Netease')] }
+	assert.equal(f.mergeRemotePlaylist(original, latest).coverImg, artwork)
+	assert.equal(f.importRemotePlaylist(latest).coverImg, artwork)
+	const removed = f.mergeRemotePlaylist(original, { ...latest, songs: [song('2', 'Netease')], remoteBinding: { ...ref('Netease'), remoteSongKeys: ['Netease:2'] } })
+	assert.equal(removed.coverImg, latest.coverImg)
+})
+await check('malformed detail aborts sibling lanes immediately and starts no later batches', async () => {
+	const ids = Array.from({ length: 1000 }, (_, i) => ({ id: i + 1 }))
+	const pending = (_url, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))))
+	const f = fixture([{ code: 200, playlist: { trackCount: 1000, trackIds: ids, tracks: [] } },
+		{ code: 200, songs: [netSong(9999)] }, pending, pending])
+	const task = f.fetchRemotePlaylist(ref('Netease'))
+	const rejected = assert.rejects(task, /ID/)
+	await rejected
+	await flush()
+	assert.equal(f.clock.pending, 0, 'Fatal validation must not wait for sibling network timeouts')
+	assert.equal(f.calls.length, 4)
+})
+await check('overall import deadline aborts repeated slow batches and preserves stored data', async () => {
+	const ids = Array.from({ length: 2201 }, (_, i) => ({ id: i + 1 }))
+	const pending = (_url, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))))
+	const original = { id: 'remote:Netease:42', songs: [song('old')], remoteBinding: ref('Netease') }
+	const f = fixture([{ code: 200, playlist: { trackCount: ids.length, trackIds: ids, tracks: [netSong(1)] } }, ...Array(40).fill(pending)], [original])
+	const rejected = assert.rejects(f.refreshRemotePlaylist(original.id), /超时/)
+	await flush(); await flush()
+	for (let i = 0; i < 6; i++) { f.clock.advance(20000); await flush(); await flush() }
+	await rejected; await flush()
+	assert.equal(f.writes.length, 0)
+	assert.equal(f.playlists[0], original)
+	assert.equal(f.clock.pending, 0)
+})
+for (const tracks of [[netSong(1), netSong(1)], [netSong(9999)]]) {
+	await check('invalid inline inventory details fail closed rather than being silently discarded', async () => {
+		const f = fixture([{ code: 200, playlist: { trackCount: 1, trackIds: [{ id: 1 }], tracks } }])
+		await assert.rejects(f.fetchRemotePlaylist(ref('Netease')), /ID/)
+		assert.equal(f.calls.length, 1)
+	})
+}
 
 finish()

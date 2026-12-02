@@ -36,11 +36,14 @@ const cache = new Map<string, { expires: number; urls: string[] }>()
 const waiting: (() => void)[] = []
 let running = 0
 
-const refreshListeners = new Map<string, Set<(uri: string) => void>>()
-export function subscribeArtworkRefresh(track: ArtworkTrack, listener: (uri: string) => void) {
+const refreshListeners = new Map<string, Set<(uri: string, revision: number) => void>>()
+const refreshRevisions = new Map<string, number>()
+let refreshSequence = 0
+export const artworkRefreshRevision = (track: ArtworkTrack) => refreshRevisions.get(neteaseArtworkKey(track) ?? '') ?? 0
+export function subscribeArtworkRefresh(track: ArtworkTrack, listener: (uri: string, revision: number) => void) {
 	const key = neteaseArtworkKey(track)
 	if (!key) return () => {}
-	const listeners = refreshListeners.get(key) ?? new Set<(uri: string) => void>()
+	const listeners = refreshListeners.get(key) ?? new Set<(uri: string, revision: number) => void>()
 	refreshListeners.set(key, listeners)
 	listeners.add(listener)
 	return () => { listeners.delete(listener); if (!listeners.size) refreshListeners.delete(key) }
@@ -49,11 +52,16 @@ export function subscribeArtworkRefresh(track: ArtworkTrack, listener: (uri: str
 export async function refreshTrackArtwork(track: ArtworkTrack): Promise<boolean> {
 	const key = neteaseArtworkKey(track)
 	if (!key) return false
+	const revision = ++refreshSequence
+	refreshRevisions.delete(key)
+	refreshRevisions.set(key, revision)
+	if (refreshRevisions.size > 128) refreshRevisions.delete(refreshRevisions.keys().next().value!)
+	updates.delete(key)
 	cache.delete(String(track.id))
 	const result = await repairNeteaseArtwork(track, [], { detailOnly: true,
 		isActive: () => !!refreshListeners.get(key)?.size })
-	if (!result.artwork) return false
-	for (const listener of refreshListeners.get(key) ?? []) listener(result.artwork)
+	if (!result.artwork || refreshRevisions.get(key) !== revision) return false
+	for (const listener of refreshListeners.get(key) ?? []) listener(result.artwork, revision)
 	return !!refreshListeners.get(key)?.size
 }
 
@@ -132,21 +140,23 @@ export async function repairNeteaseArtwork(
 	return { artwork: candidates[0] || '', candidates }
 }
 
-const updates = new Map<string, { artwork: string; previousVerified?: string; previousArtwork?: string }>()
+const updates = new Map<string, { artwork: string; previousVerified?: string; previousArtwork?: string; manual?: boolean; revision?: number }>()
 let persistTimer: ReturnType<typeof setTimeout> | undefined
 
 /** Enqueue only artwork confirmed by Image.onLoad (or a verified image response). */
-export function updateTrackArtwork(track: ArtworkTrack, artwork: string): void {
+export function updateTrackArtwork(track: ArtworkTrack, artwork: string, confirmation: { revision?: number; manual?: boolean } = {}): void {
 	const key = neteaseArtworkKey(track)
 	if (!key || !usableArtwork(artwork)) return
+	if (confirmation.revision !== undefined && confirmation.revision !== artworkRefreshRevision(track)) return
 	if (track.artwork === artwork && track.verifiedArtwork === artwork) {
 		const lists = playListsStore.getValue() ?? PersistStatus.get('music.playLists') ?? []
 		// A manual confirmation can still promote an already-verified head image.
 		if (!lists.some(list => list.songs.slice(0, PLAYLIST_ARTWORK_HEAD_LIMIT)
 			.some(song => neteaseArtworkKey(song) === key) && withHeadSongCover(list) !== list)) return
 	}
-	updates.set(key, { artwork, previousVerified: track.verifiedArtwork, previousArtwork: track.artwork })
-	if (persistTimer === undefined) persistTimer = setTimeout(flushTrackArtworkUpdates, 250)
+	updates.set(key, { artwork, previousVerified: track.verifiedArtwork, previousArtwork: track.artwork, ...confirmation })
+	if (confirmation.manual) flushTrackArtworkUpdates()
+	else if (persistTimer === undefined) persistTimer = setTimeout(flushTrackArtworkUpdates, 250)
 }
 
 /** One traversal/write per collection per batch; read latest stores at flush time. */
@@ -159,7 +169,8 @@ export function flushTrackArtworkUpdates(): void {
 	const patch = <T extends ArtworkTrack>(track: T): T => {
 		const key = neteaseArtworkKey(track)
 		const update = key ? batch.get(key) : undefined
-		if (track.verifiedArtwork && track.verifiedArtwork !== update?.previousVerified &&
+		if (update?.revision !== undefined && update.revision !== artworkRefreshRevision(track)) return track
+		if (!update?.manual && track.verifiedArtwork && track.verifiedArtwork !== update?.previousVerified &&
 			track.verifiedArtwork !== update?.previousArtwork && track.verifiedArtwork !== update?.artwork) return track
 		const artwork = update?.artwork
 		return artwork && (artwork !== track.artwork || artwork !== track.verifiedArtwork)

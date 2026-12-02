@@ -2,7 +2,10 @@
 import { loadModule } from './native-services-fixture.mjs'
 import CryptoJS from 'crypto-js'
 
-const remote = loadModule('src/helpers/userApi/remotePlaylist.ts', { 'expo/fetch': {
+const remote = loadModule('src/helpers/userApi/remotePlaylist.ts', {
+	'../playlistArtworkPolicy': loadModule('src/helpers/playlistArtworkPolicy.ts', {
+		'@/utils/imageUtils': loadModule('src/utils/imageUtils.ts', {}, { URL }),
+	}), 'expo/fetch': {
 	async fetch(url, options) {
 		try {
 			const response = await fetch(url, options)
@@ -43,9 +46,11 @@ for (const input of inputs.length ? inputs : [
 	const parsed = remote.parseRemotePlaylistReference(input)
 	const sample = { platform: parsed?.platform, remoteId: parsed?.remoteId }
 	try {
+		const start = performance.now()
 		const result = await remote.fetchRemotePlaylistFromInput(input)
 		console.log(JSON.stringify({ sample, success: true, id: result.id, songs: result.songs.length,
-			uniqueSongs: new Set(result.songs.map(song => song.id)).size, qqCompleteness: result.qqCompleteness }))
+			uniqueSongs: new Set(result.songs.map(song => song.id)).size, qqCompleteness: result.qqCompleteness,
+			neteaseCompleteness: result.neteaseCompleteness, elapsedMs: Math.round(performance.now() - start) }))
 	} catch (error) {
 		console.log(JSON.stringify({ sample, success: false, error: error.message.replace(/https?:\/\/[^\s]+/g, '[URL omitted]') }))
 		process.exitCode = 1

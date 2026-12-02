@@ -1,5 +1,6 @@
 import { fetch } from 'expo/fetch'
 import CryptoJS from 'crypto-js'
+import { PLAYLIST_ARTWORK_HEAD_LIMIT, withHeadSongCover } from '../playlistArtworkPolicy'
 
 export type RemotePlaylistPlatform = 'QQ' | 'Netease'
 
@@ -13,6 +14,38 @@ export type RemotePlaylistResult = IMusic.PlayList & {
 	success: true
 	remoteBinding: NonNullable<IMusic.PlayList['remoteBinding']>
 	qqCompleteness?: { total: number; available: number; unavailableSongIds: string[] }
+	neteaseCompleteness?: { total: number; available: number; unavailableSongIds: string[]; failedSongIds: string[] }
+}
+
+export type RemotePlaylistFetchOptions = {
+	signal?: AbortSignal
+	onProgress?: (progress: { loaded: number; total: number }) => void
+}
+
+function assertNotCancelled(signal?: AbortSignal) {
+	if (signal?.aborted) throw new Error('已取消歌单获取')
+}
+
+/** One overall budget, including redirects, all pages and finite retries. */
+async function withPlaylistDeadline<T>(options: RemotePlaylistFetchOptions, task: (options: RemotePlaylistFetchOptions) => Promise<T>): Promise<T> {
+	assertNotCancelled(options.signal)
+	const controller = new AbortController()
+	const abort = () => controller.abort()
+	options.signal?.addEventListener('abort', abort, { once: true })
+	let expired = false
+	const timer = setTimeout(() => { expired = true; controller.abort() }, 120000)
+	try {
+		const result = await task({ ...options, signal: controller.signal })
+		assertNotCancelled(controller.signal)
+		return result
+	} catch (error) {
+		if (expired) throw new Error('歌单获取超时，请重试；本地数据未更改')
+		throw error
+	} finally {
+		controller.abort()
+		clearTimeout(timer)
+		options.signal?.removeEventListener('abort', abort)
+	}
 }
 
 export function remotePlaylistId(reference: Pick<RemotePlaylistReference, 'platform' | 'remoteId'>) {
@@ -33,11 +66,12 @@ export function parseRemotePlaylistReference(input: string, preferredPlatform?: 
 	const page = new URL(path, url.origin)
 	const nonPlaylist = /\/(?:song|songdetail|album|albumdetail|singer|artist)(?:\/|\.|$)/i.test(page.pathname)
 	const remoteId = page.pathname.match(/^\/(?:n\/(?:ryqq|yqq)\/)?playlist\/(\d+)(?:\.html)?\/?$/i)?.[1]
+		?? (platform === 'Netease' ? page.pathname.match(/^\/(?:m\/)?playlist\/(\d+)\/\d+\/?$/i)?.[1] : null)
 		?? (platform === 'QQ' ? page.pathname.match(/^\/n\/(?:ryqq|yqq)\/playsquare\/(\d+)(?:\.html)?\/?$/i)?.[1] : null)
 		?? (platform === 'QQ' ? page.searchParams.get('disstid') : null)
 		// Shipped QQ imports accepted an id parameter without depending on the share-page path.
 		?? (platform === 'QQ' && !nonPlaylist ? page.searchParams.get('id') : null)
-		?? (/^\/(?:m\/)?playlist\/?$/i.test(page.pathname)
+		?? (/^\/(?:m\/|my\/m\/music\/)?playlist\/?$/i.test(page.pathname)
 			|| (platform === 'QQ' && /\/share\/details\/taoge\.html$/i.test(page.pathname)) ? page.searchParams.get('id') : null)
 	if (!remoteId || !/^\d+$/.test(remoteId)) return null
 	return { platform, remoteId, sourceUrl: url.href } satisfies RemotePlaylistReference
@@ -61,7 +95,8 @@ function playlistLink(input: string) {
 	}
 }
 
-async function resolvePlaylistReference(input: string, preferredPlatform?: RemotePlaylistPlatform) {
+async function resolvePlaylistReference(input: string, preferredPlatform?: RemotePlaylistPlatform, signal?: AbortSignal) {
+	assertNotCancelled(signal)
 	const direct = parseRemotePlaylistReference(input, preferredPlatform)
 	if (direct?.remoteId) return { ...direct, remoteId: direct.remoteId }
 	const link = playlistLink(input)
@@ -69,12 +104,15 @@ async function resolvePlaylistReference(input: string, preferredPlatform?: Remot
 		throw new Error('无法识别歌单链接，或链接与所选平台不符')
 	}
 	const controller = new AbortController()
+	const abort = () => controller.abort()
+	signal?.addEventListener('abort', abort, { once: true })
 	const timer = setTimeout(() => controller.abort(), 20000)
 	const sourceUrl = link.url.href
 	let url = link.url
 	try {
 		// One deadline for the whole chain; validate every Location before requesting it.
 		for (let redirects = 0; redirects <= 5; redirects++) {
+			assertNotCancelled(signal)
 			const response = await fetch(url.href, { redirect: 'manual', credentials: 'omit', signal: controller.signal })
 			if (response.redirected) throw new Error('短链请求未能禁用自动跳转')
 			if (![301, 302, 303, 307, 308].includes(response.status)) {
@@ -95,11 +133,15 @@ async function resolvePlaylistReference(input: string, preferredPlatform?: Remot
 		throw new Error('无法解析歌单短链')
 	} finally {
 		clearTimeout(timer)
+		signal?.removeEventListener('abort', abort)
 	}
 }
 
-export async function requestJson(url: string, headers?: Record<string, string>) {
+export async function requestJson(url: string, headers?: Record<string, string>, signal?: AbortSignal) {
+	assertNotCancelled(signal)
 	const controller = new AbortController()
+	const abort = () => controller.abort()
+	signal?.addEventListener('abort', abort, { once: true })
 	const timer = setTimeout(() => controller.abort(), 20000)
 	try {
 		const response = await fetch(url, { signal: controller.signal, headers, credentials: 'omit', redirect: 'error' })
@@ -107,6 +149,7 @@ export async function requestJson(url: string, headers?: Record<string, string>)
 		// Image IDs exceed JS integer precision. Match whole JSON strings so escaped
 		// field names inside descriptions are never rewritten as object keys.
 		const text = await response.text()
+		assertNotCancelled(signal)
 		const data = JSON.parse(text.replace(/("(?:\\.|[^"\\])*")(\s*:\s*)(\d+)(?=\s*[,}])|"(?:\\.|[^"\\])*"/g,
 			(token, key, separator, id) => /^"(?:coverImgId|picId|pic)"$/.test(key) ? `${key}${separator}"${id}"` : token))
 		if (data.code != null && data.code !== 0 && data.code !== 200) {
@@ -115,6 +158,7 @@ export async function requestJson(url: string, headers?: Record<string, string>)
 		return data
 	} finally {
 		clearTimeout(timer)
+		signal?.removeEventListener('abort', abort)
 	}
 }
 
@@ -164,8 +208,8 @@ export function normalizeNeteaseSong(song: any): IMusic.IMusicItem {
 	}
 }
 
-async function fetchNeteasePlaylist(reference: RemotePlaylistReference) {
-	const data = await requestJson(`https://music.163.com/api/v6/playlist/detail?id=${encodeURIComponent(reference.remoteId)}&n=100000&s=0`)
+async function fetchNeteasePlaylist(reference: RemotePlaylistReference, options: RemotePlaylistFetchOptions) {
+	const data = await requestJson(`https://music.163.com/api/v6/playlist/detail?id=${encodeURIComponent(reference.remoteId)}&n=100000&s=0`, undefined, options.signal)
 	const playlist = data?.playlist ?? data?.result
 	if (!playlist) throw new Error('网易云歌单不存在或不可访问')
 	// Use the ordered ID inventory, not tracks.length; an explicit count still detects server caps.
@@ -173,36 +217,77 @@ async function fetchNeteasePlaylist(reference: RemotePlaylistReference) {
 	if (!Array.isArray(playlist.tracks) && !Array.isArray(playlist.trackIds)) throw new Error('网易云歌曲列表缺失')
 	const tracks = Array.isArray(playlist.tracks) ? playlist.tracks : []
 	let ordered = tracks
+	const unavailableSongIds: string[] = [], failedSongIds: string[] = []
 	if (Array.isArray(playlist.trackIds)) {
 		const ids = playlist.trackIds.map((item: any) => String(item?.id ?? ''))
-		if (ids.length !== total || ids.some((id: string) => !/^\d+$/.test(id)) || new Set(ids).size !== total) {
+		if (ids.length !== total || ids.some((id: string) => !/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)) || Number(id) <= 0) || new Set(ids).size !== total) {
 			throw new Error('网易云歌曲 ID 列表不完整，未更新本地数据')
 		}
-		const byId = new Map<string, any>(tracks.filter((song: any) => song?.id != null).map((song: any) => [String(song.id), song]))
-		const missing = ids.filter((id: string) => !byId.has(id))
-		for (let offset = 0; offset < missing.length; offset += 200) {
-			const batch = missing.slice(offset, offset + 200)
-			const detail = await requestJson(`https://music.163.com/api/song/detail?ids=${encodeURIComponent(JSON.stringify(batch.map(Number)))}`)
-			if (!Array.isArray(detail?.songs)) throw new Error('网易云歌曲详情缺失')
-			for (const song of detail.songs) if (song?.id != null) byId.set(String(song.id), song)
-			if (batch.some((id: string) => !byId.has(id))) throw new Error('网易云歌曲详情不完整，未更新本地数据')
+		const inventory = new Set<string>(ids)
+		const byId = new Map<string, any>()
+		for (const song of tracks) {
+			const id = String(song?.id)
+			if (!inventory.has(id) || byId.has(id) || typeof song?.name !== 'string' || !song.name.trim()) {
+				throw new Error('网易云歌曲详情 ID 或名称无效，未更新本地数据')
+			}
+			byId.set(id, song)
 		}
-		ordered = ids.map((id: string) => byId.get(id))
+		const missing = ids.filter((id: string) => !byId.has(id))
+		options.onProgress?.({ loaded: byId.size, total })
+		let offset = 0
+		const worker = async () => {
+			while (offset < missing.length) {
+				assertNotCancelled(options.signal)
+				const batch = missing.slice(offset, offset += 200)
+				let detail: any
+				for (let attempt = 0; attempt < 2; attempt++) {
+					try {
+						detail = await requestJson(`https://music.163.com/api/song/detail?ids=${encodeURIComponent(JSON.stringify(batch.map(Number)))}`, undefined, options.signal)
+						break
+					} catch {
+						assertNotCancelled(options.signal)
+						if (attempt === 1) failedSongIds.push(...batch)
+					}
+				}
+				if (detail) {
+					if (!Array.isArray(detail.songs)) throw new Error('网易云歌曲详情缺失')
+					const seen = new Set<string>()
+					for (const song of detail.songs) {
+						const id = String(song?.id)
+						if (!batch.includes(id) || seen.has(id) || !song?.name) throw new Error('网易云歌曲详情 ID 或名称无效，未更新本地数据')
+						seen.add(id)
+						byId.set(id, song)
+					}
+					unavailableSongIds.push(...batch.filter(id => !byId.has(id)))
+				}
+				options.onProgress?.({ loaded: byId.size, total })
+			}
+		}
+		const workers = Array.from({ length: Math.min(3, Math.ceil(missing.length / 200)) }, worker)
+		// A fatal validation error rejects immediately; the outer request scope
+		// aborts sibling lanes instead of waiting through their network deadlines.
+		await Promise.all(workers)
+		assertNotCancelled(options.signal)
+		if (failedSongIds.length && byId.size === 0) throw new Error('网易云歌曲详情请求失败，请重试；本地数据未更改')
+		// Keep every inventory ID, including unavailable details. Never turn a lost
+		// network batch into a remote deletion or silently shorten a user's playlist.
+		ordered = ids.map((id: string) => byId.get(id) ?? { id, name: `歌曲详情暂不可用 (${id})`, unavailable: true })
 	}
 	if (ordered.length !== total || ordered.some((song: any) => !song?.id || !song.name)
 		|| new Set(ordered.map((song: any) => String(song.id))).size !== total) {
 		throw new Error('网易云歌曲列表不完整，未更新本地数据')
 	}
-	const songs = ordered.map(normalizeNeteaseSong)
+	const songs = ordered.map(song => ({ ...normalizeNeteaseSong(song), ...(song.unavailable ? { unavailable: true } : {}) }))
 	return {
 		artist: playlist.creator?.nickname || '网易云音乐', name: playlist.name || '未命名歌单',
 		artwork: remoteArtwork(playlist.coverImgUrl, playlist.coverImg?.url, playlist.picUrl)
 			|| neteaseImage(playlist.coverImgId_str, playlist.coverImgId) || remoteArtwork(songs[0]?.artwork),
 		description: playlist.description || '', songs,
+		neteaseCompleteness: { total, available: songs.filter(song => !song.unavailable).length, unavailableSongIds, failedSongIds },
 	}
 }
 
-async function fetchQQPlaylist(reference: RemotePlaylistReference) {
+async function fetchQQPlaylist(reference: RemotePlaylistReference, options: RemotePlaylistFetchOptions) {
 	const songs: IMusic.IMusicItem[] = []
 	const seen = new Set<string>()
 	let metadata: any
@@ -217,7 +302,7 @@ async function fetchQQPlaylist(reference: RemotePlaylistReference) {
 		}
 		const requestPage = () => requestJson(`https://c.y.qq.com/${legacy
 			? `v8/fcg-bin/fcg_v8_playlist_cp.fcg?newsong=1&id=${encodeURIComponent(reference.remoteId)}&inCharset=GB2312&outCharset=utf-8`
-			: `qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=${encodeURIComponent(reference.remoteId)}`}&format=json&song_begin=${offset}&song_num=100`, headers)
+			: `qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=${encodeURIComponent(reference.remoteId)}`}&format=json&song_begin=${offset}&song_num=100`, headers, options.signal)
 		let data
 		try {
 			data = await requestPage()
@@ -288,6 +373,7 @@ async function fetchQQPlaylist(reference: RemotePlaylistReference) {
 		}
 		if (songs.length > total) throw new Error('QQ 歌单总数不一致')
 		offset += consumed
+		options.onProgress?.({ loaded: songs.length, total })
 	} while (offset < total)
 	return {
 		artist: metadata.nickname || 'QQ音乐', name: metadata.dissname || '未命名歌单',
@@ -296,17 +382,24 @@ async function fetchQQPlaylist(reference: RemotePlaylistReference) {
 	}
 }
 
-export async function fetchRemotePlaylist(reference: RemotePlaylistReference): Promise<RemotePlaylistResult> {
-	const result = reference.platform === 'Netease' ? await fetchNeteasePlaylist(reference) : await fetchQQPlaylist(reference)
+async function fetchResolvedPlaylist(reference: RemotePlaylistReference, options: RemotePlaylistFetchOptions): Promise<RemotePlaylistResult> {
+	assertNotCancelled(options.signal)
+	const result = reference.platform === 'Netease' ? await fetchNeteasePlaylist(reference, options) : await fetchQQPlaylist(reference, options)
 	return {
 		...result, coverImg: result.artwork, success: true, id: remotePlaylistId(reference), platform: reference.platform, title: result.name,
 		remoteBinding: { ...reference, lastImportedAt: Date.now(), remoteSongKeys: result.songs.map(songKey) },
 	}
 }
 
-export async function fetchRemotePlaylistFromInput(input: string, preferredPlatform?: RemotePlaylistPlatform) {
-	const reference = await resolvePlaylistReference(input, preferredPlatform)
-	return fetchRemotePlaylist(reference)
+export function fetchRemotePlaylist(reference: RemotePlaylistReference, options: RemotePlaylistFetchOptions = {}): Promise<RemotePlaylistResult> {
+	return withPlaylistDeadline(options, scoped => fetchResolvedPlaylist(reference, scoped))
+}
+
+export async function fetchRemotePlaylistFromInput(input: string, preferredPlatform?: RemotePlaylistPlatform, options: RemotePlaylistFetchOptions = {}) {
+	return withPlaylistDeadline(options, async scoped => {
+		const reference = await resolvePlaylistReference(input, preferredPlatform, scoped.signal)
+		return fetchResolvedPlaylist(reference, scoped)
+	})
 }
 
 export function getPlaylistReference(playlist: IMusic.PlayList): RemotePlaylistReference | undefined {
@@ -340,7 +433,11 @@ export function mergeRemotePlaylist(existing: IMusic.PlayList, latest: RemotePla
 	const previousSongs = new Map(existing.songs.map(song => [songKey(song), song]))
 	const retained = existing.songs.filter((song) => merge || song.localAdded || preserveUnknown
 		|| (previousKeys && !previousKeys.includes(songKey(song))))
-	return {
+	const failedIds = new Set(latest.neteaseCompleteness?.failedSongIds)
+	const promotedHead = !existing.customCover && existing.songs.slice(0, PLAYLIST_ARTWORK_HEAD_LIMIT)
+		.some(song => remoteArtwork(song.verifiedArtwork) && song.artwork === song.verifiedArtwork
+			&& (existing.coverImg || existing.artwork) === song.verifiedArtwork)
+	const result = {
 		...existing, ...latest, id: latest.id,
 		name: existing.customName ? existing.name : latest.name,
 		title: existing.customName ? existing.title : latest.title,
@@ -348,12 +445,20 @@ export function mergeRemotePlaylist(existing: IMusic.PlayList, latest: RemotePla
 		customName: existing.customName, customCover: undefined,
 		songs: [...latest.songs.map((song) => {
 			const old = previousSongs.get(songKey(song))
+			// A lost batch is not evidence of metadata deletion or unplayability.
+			// Successful omissions keep old display metadata but stay unavailable.
+			const metadata = song.unavailable && old
+				? { ...old, unavailable: failedIds.has(song.id) ? old.unavailable : true,
+					url: failedIds.has(song.id) ? old.url : song.url } : song
 			// A valid-looking remote URL may still be broken; keep the exact onLoad-confirmed URI.
 			const verified = remoteArtwork(old?.verifiedArtwork) ? old?.verifiedArtwork : undefined
 			const artwork = verified || remoteArtwork(song.artwork, old?.artwork)
-			return { ...song, artwork, ...(verified ? { verifiedArtwork: verified } : {}),
+			return { ...metadata, artwork, ...(verified ? { verifiedArtwork: verified } : {}),
 				...(localKeys.has(songKey(song)) ? { localAdded: true } : {}) }
 		}),
 			...retained.filter((song) => !remoteKeys.has(songKey(song))).map((song) => ({ ...song, localAdded: true }))],
 	}
+	// Reapply only an already-promoted head cover. Explicit remote refresh of
+	// custom playlist covers retains its existing behavior.
+	return promotedHead ? withHeadSongCover(result) : result
 }

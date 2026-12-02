@@ -137,6 +137,26 @@ let lyricsSequence = 0
 let retryLyrics: (() => Promise<void>) | null = null
 let playbackDeadline: ReturnType<typeof setTimeout> | null = null
 let automaticRetry = 0
+// Display-only until the user presses Play. Never restore an expiring transport URL.
+let restoredSession: { track: IMusic.IMusicItem; position: number } | null = null
+let lastProgressWrite = 0
+let setupComplete = false
+let setupPending: Promise<void> | null = null
+
+function sessionPosition(value: unknown, duration?: number) {
+	const position = typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0
+	return duration && Number.isFinite(duration) && duration > 0 ? Math.min(position, duration) : position
+}
+
+function savePlaybackPosition(force = false) {
+	if (!isCurrentNativeItem(ReactNativeTrackPlayer.getActiveMediaItem()) || trackSourceLoadingStore.getValue() !== null) return
+	if (playbackIntentStore.getValue() === 'stop') return
+	if (!force && Date.now() - lastProgressWrite < 5000) return
+	const progress = ReactNativeTrackPlayer.getProgress()
+	if (!Number.isFinite(progress.position) || progress.position < 0) return
+	lastProgressWrite = Date.now()
+	PersistStatus.set('music.progress', sessionPosition(progress.position, progress.duration))
+}
 
 function clearPlaybackDeadline() {
 	if (playbackDeadline !== null) clearTimeout(playbackDeadline)
@@ -444,6 +464,8 @@ function handleNativeTransition(item: MediaItem | null | undefined, index: numbe
 
 function observeNativeTransport(intent: 'play' | 'pause' | 'stop') {
 	// Hybrid transport already ran natively. Only reconcile pending JS work here.
+	// Native Stop can already have reset position to zero; keep the last owned sample.
+	if (intent === 'pause') savePlaybackPosition(true)
 	setPlaybackIntent(intent)
 	if (intent !== 'play') clearPlaybackDeadline()
 	if (intent === 'stop') {
@@ -476,24 +498,32 @@ function reset() {
 	playbackIntentStore.setValue('stop')
 	trackSourceLoadingStore.setValue(null)
 	nativeQueue = null
+	restoredSession = null
 	ReactNativeTrackPlayer.clear()
 }
 
 const hotModule = module as typeof module & { hot?: { dispose(callback: () => void): void } }
 hotModule.hot?.dispose(() => {
+	savePlaybackPosition(true)
 	reset()
 	playerSubscriptions.forEach((subscription) => subscription.remove())
 	playerSubscriptions = []
+	setupComplete = false
 })
 
 function migrate() {
-	PersistStatus.set('music.rate', 1)
-	PersistStatus.set('music.repeatMode', MusicRepeatMode.QUEUE)
-	PersistStatus.set('music.progress', 0)
 	Config.set('status.music', undefined)
 }
 
-async function setupTrackPlayer() {
+function setupTrackPlayer(): Promise<void> {
+	if (setupComplete) return Promise.resolve()
+	if (setupPending) return setupPending
+	setupPending = restoreTrackPlayer().then(() => { setupComplete = true }).finally(() => { setupPending = null })
+	return setupPending
+}
+
+async function restoreTrackPlayer() {
+	const initialRevision = controlRevision
 	migrate()
 	const rate = PersistStatus.get('music.rate')
 	const musicQueue = PersistStatus.get('music.play-list')
@@ -562,8 +592,17 @@ async function setupTrackPlayer() {
 	if (importedLocalMusic) {
 		importedLocalMusicStore.setValue(importedLocalMusic)
 	}
-	if (restoredQueue && Array.isArray(restoredQueue)) {
-		addAll(restoredQueue, undefined, repeatMode === MusicRepeatMode.SHUFFLE)
+	if (initialRevision === controlRevision && restoredQueue && Array.isArray(restoredQueue)) {
+		// Persisted queue already has its shuffle order. Do not shuffle it a second time.
+		addAll(restoredQueue)
+	}
+	if (!currentMusicStore.getValue() && !nativeQueue && initialRevision === controlRevision && track && isInPlayList(track)) {
+		const queued = getPlayList().find(item => isSameMediaItem(item, track))!
+		const restored = { ...track, ...queued }
+		setCurrentMusic(restored)
+		restoredSession = { track: restored, position: sessionPosition(progress, restored.duration) }
+		playbackIntentStore.setValue('pause')
+		lyricsStatusStore.setValue({ status: 'idle', retryable: false })
 	}
 	if (autoCacheLocal == true || autoCacheLocal == false) {
 		autoCacheLocalStore.setValue(autoCacheLocal)
@@ -580,6 +619,10 @@ async function setupTrackPlayer() {
 	}
 	if (playerSubscriptions.length === 0) {
 		playerSubscriptions.push(
+			AppState.addEventListener('change', state => { if (state !== 'active') savePlaybackPosition(true) }),
+			ReactNativeTrackPlayer.addEventListener(Event.PlaybackProgressUpdated, event => {
+				if (isCurrentProgressEvent(event)) savePlaybackPosition()
+			}),
 			{ remove: onPreparationInvalidated(invalidatePreparedSlot) },
 			ReactNativeTrackPlayer.addEventListener(Event.PlaybackStateChanged, reconcileStreamPriority),
 			ReactNativeTrackPlayer.addEventListener(Event.IsPlayingChanged, reconcileStreamPriority),
@@ -634,8 +677,8 @@ async function failToPlay(retry = false, confirmed = true) {
 	const clean = { ...failedMusic, url: undefined, headers: undefined, userAgent: undefined,
 		cacheSourceId: undefined, cacheQuality: undefined }
 	setCurrentMusic(clean)
-	PersistStatus.set('music.musicItem', undefined)
-	PersistStatus.set('music.progress', 0)
+	PersistStatus.set('music.musicItem', restoredSession ? clean : undefined)
+	PersistStatus.set('music.progress', restoredSession?.position ?? 0)
 	nativeQueue = null
 	ReactNativeTrackPlayer.clear()
 	if (!retry) return
@@ -861,12 +904,14 @@ const clearToBePlayed = async () => {
 
 /** 暂停 */
 const pause = () => {
+	savePlaybackPosition(true)
 	clearPlaybackDeadline()
 	setPlaybackIntent('pause')
 	ReactNativeTrackPlayer.pause()
 }
 
 const stop = () => {
+	savePlaybackPosition(true)
 	clearPlaybackDeadline()
 	setPlaybackIntent('stop')
 	retirePreparedSlot()
@@ -892,7 +937,11 @@ const setTrackSource = (track: Track) => {
 	ReactNativeTrackPlayer.setMediaItems(items)
 	setCurrentMusic(track as IMusic.IMusicItem)
 	PersistStatus.set('music.musicItem', track as IMusic.IMusicItem)
-	PersistStatus.set('music.progress', 0)
+	const resume = restoredSession && isSameMediaItem(restoredSession.track, track as IMusic.IMusicItem) ? restoredSession : null
+	if (resume) ReactNativeTrackPlayer.seekTo(resume.position)
+	PersistStatus.set('music.progress', resume?.position ?? 0)
+	restoredSession = null
+	lastProgressWrite = 0
 
 	const intent = playbackIntentStore.getValue()
 	if (intent === 'play') {
@@ -910,6 +959,7 @@ const setTrackSource = (track: Track) => {
  *
  */
 const setCurrentMusic = (musicItem?: IMusic.IMusicItem | null) => {
+	if (restoredSession && !isSameMediaItem(restoredSession.track, musicItem)) restoredSession = null
 	if (!isSameMediaItem(musicItem, currentMusicStore.getValue()) || !musicItem) {
 		lyricsSequence++
 		retryLyrics = null
@@ -1331,7 +1381,7 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 		// 4. Resolve source (cache check + network if needed)
 		const source = await resolveSource(musicItem, {
 			requestType: 'current',
-			fresh,
+			fresh: fresh || !!restoredSession,
 		})
 
 		// 5. Race condition guard
@@ -1550,7 +1600,7 @@ const emptyProgress = { position: 0, duration: 0, buffered: 0, cached: 0 }
 function getProgress() {
 	return isCurrentNativeItem(ReactNativeTrackPlayer.getActiveMediaItem())
 		? ReactNativeTrackPlayer.getProgress()
-		: emptyProgress
+		: restoredSession ? { ...emptyProgress, position: restoredSession.position, duration: restoredSession.track.duration || 0 } : emptyProgress
 }
 
 function useMusicProgress(intervalSeconds = 1) {
@@ -1711,7 +1761,15 @@ const myTrackPlayer = {
 	useProgress: useMusicProgress,
 	seekTo: (position: number) => {
 		retirePreparedSlot()
+		if (restoredSession && !nativeQueue) {
+			restoredSession.position = sessionPosition(position, restoredSession.track.duration)
+			PersistStatus.set('music.progress', restoredSession.position)
+			// No native progress tick exists while the session is display-only.
+			currentMusicStore.setValue({ ...currentMusicStore.getValue()! })
+			return
+		}
 		ReactNativeTrackPlayer.seekTo(position)
+		savePlaybackPosition(true)
 		reconcileStreamPriority()
 	},
 	isCurrentNativeItem,

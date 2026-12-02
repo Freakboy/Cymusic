@@ -84,7 +84,7 @@ function runtime() {
 			setPlayList: (tracks) => { list = tracks },
 		},
 		'@/utils/mediaIndexMap': { createMediaIndexMap: (tracks) => ({ has: (track) => tracks.some((entry) => same(entry, track)) }) },
-		'react-native': { Alert: { alert: (...args) => h.calls.alerts.push(args) }, AppState: { currentState: 'active' },
+		'react-native': { Alert: { alert: (...args) => h.calls.alerts.push(args) }, AppState: h.appState,
 			Image: { resolveAssetSource: () => ({ uri: 'file:///app/silence.mp3' }) } },
 		'@/helpers/userApi/getMusicSource': { myGetLyric: async (track) => ({ lyric: `lyric:${track.id}` }) },
 		'./sourceLyric': sourceLyric,

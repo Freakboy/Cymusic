@@ -5,12 +5,12 @@ import CryptoJS from 'crypto-js'
 const { check, finish } = checks()
 const images = loadModule('src/utils/imageUtils.ts', {}, { URL })
 const policy = loadModule('src/helpers/playlistArtworkPolicy.ts', { '@/utils/imageUtils': images })
-const remote = loadModule('src/helpers/userApi/remotePlaylist.ts', { 'expo/fetch': {}, 'crypto-js': CryptoJS }, { URL })
+const remote = loadModule('src/helpers/userApi/remotePlaylist.ts', { 'expo/fetch': {}, 'crypto-js': CryptoJS, '../playlistArtworkPolicy': policy }, { URL })
 const song = (id, extra = {}) => ({ id, platform: 'Netease', title: id, artwork: '', ...extra })
 const list = songs => ({ id: 'list', songs, artwork: 'https://old/cover.jpg', coverImg: 'https://old/cover.jpg' })
 function fixture(initial, loader = async () => ({ width: 50, height: 50, release() {} })) {
 	let lists = [initial]
-	const requests = [], details = [], writes = [], clock = fakeClock()
+	const requests = [], details = [], writes = [], clock = fakeClock(), revisions = new Map()
 	const stores = { playListsStore: { getValue: () => lists, setValue: next => { lists = next } } }
 	const persistence = { set: (key, next) => { writes.push({ key, next }) } }
 	const recovery = loadModule('src/helpers/playlistArtworkRecovery.ts', {
@@ -18,11 +18,11 @@ function fixture(initial, loader = async () => ({ width: 50, height: 50, release
 		'@/player/PlayerStore': stores,
 		'@/store/PersistStatus': persistence,
 		'@/utils/imageUtils': images, './playlistArtworkPolicy': policy,
-		'./neteaseArtwork': { repairNeteaseArtwork: async track => {
+		'./neteaseArtwork': { artworkRefreshRevision: track => revisions.get(track.id) ?? 0, repairNeteaseArtwork: async track => {
 			details.push(track.id); return { artwork: `https://new/${track.id}.jpg` }
 		} },
 	}, { ...clock })
-	return { ...recovery, clock, requests, details, writes, get lists() { return lists }, set lists(next) { lists = next },
+	return { ...recovery, clock, requests, details, writes, revisions, get lists() { return lists }, set lists(next) { lists = next },
 		refresh(latest) {
 			return loadModule('src/helpers/remotePlaylistStore.ts', {
 				'@/player/PlayerStore': stores, '@/store/PersistStatus': persistence,
@@ -159,5 +159,43 @@ await check('image failures cannot reject a successful remote metadata refresh',
 	assert.equal(result.name, 'metadata saved')
 	assert.equal(f.lists[0].name, 'metadata saved')
 	assert.equal(f.writes.length, 1)
+})
+await check('failed verified playlist cover repairs only the head and deduplicates repeated mounts/errors', async () => {
+	const artwork = 'https://bad/1.jpg'
+	const f = fixture({ ...list([song('1', { artwork, verifiedArtwork: artwork }), song('2'), song('3'), song('4')]), artwork, coverImg: artwork })
+	await f.recoverPlaylistCoverArtwork('list', [artwork])
+	assert.equal(f.lists[0].coverImg, 'https://new/1.jpg')
+	assert.equal(f.details.length, 3)
+	assert(!f.details.includes('4'))
+	const failed = fixture(list([song('1')]), async () => { throw new Error('offline') })
+	await Promise.all(Array.from({ length: 10 }, () => failed.recoverPlaylistCoverArtwork('list', ['https://old/cover.jpg'])))
+	await failed.recoverPlaylistCoverArtwork('list', ['https://old/cover.jpg'])
+	assert.equal(failed.details.length, 1)
+	assert.equal(failed.writes.length, 0)
+	const custom = fixture({ ...list([song('1')]), customCover: true })
+	await custom.recoverPlaylistCoverArtwork('list', ['https://old/cover.jpg'])
+	assert.equal(custom.requests.length, 0)
+	assert.equal(custom.details.length, 0)
+	const second = 'https://known/2.jpg'
+	const alternate = fixture({ ...list([song('1', { artwork, verifiedArtwork: artwork }), song('2', { artwork: second, verifiedArtwork: second })]), artwork, coverImg: artwork }, async () => { throw new Error('offline') })
+	await alternate.recoverPlaylistCoverArtwork('list', [artwork])
+	assert.equal(alternate.lists[0].coverImg, second, 'A failed verified head must not mask a usable second head')
+	assert.equal(alternate.lists[0].songs[0].verifiedArtwork, undefined)
+})
+await check('manual refresh begun during background decode fences both confirmation and failed-marker removal', async () => {
+	for (const failedCover of [false, true]) {
+		const artwork = 'https://bad/1.jpg', gate = deferred()
+		const initial = { ...list([song('1', failedCover ? { artwork, verifiedArtwork: artwork } : {})]), artwork, coverImg: artwork }
+		const f = fixture(initial, () => gate.promise)
+		const task = f.recoverPlaylistCoverArtwork('list', failedCover ? [artwork] : [])
+		await flush()
+		assert.equal(f.requests.length, 1)
+		f.revisions.set('1', 1)
+		if (failedCover) gate.reject(new Error('offline'))
+		else gate.resolve({ width: 10, height: 10, release() {} })
+		await task
+		assert.equal(f.writes.length, 0, 'Background completion cannot confirm or invalidate an image from a newer manual request')
+		assert.equal(f.lists[0], initial)
+	}
 })
 finish()

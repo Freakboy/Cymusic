@@ -4,8 +4,11 @@ import { assert, checks, deferred, flush, loadModule } from './native-services-f
 import { fakeClock } from './request-fixture.mjs'
 
 const { check, finish } = checks()
+const images = loadModule('src/utils/imageUtils.ts', {}, { URL })
+const policy = loadModule('src/helpers/playlistArtworkPolicy.ts', { '@/utils/imageUtils': images })
 const remote = loadModule('src/helpers/userApi/remotePlaylist.ts', {
 	'expo/fetch': { fetch: () => { throw new Error('Unexpected fetch') } }, 'crypto-js': CryptoJS,
+	'../playlistArtworkPolicy': policy,
 }, { URL })
 
 await check('empty modern al does not hide legacy album metadata and artwork', () => {
@@ -23,7 +26,6 @@ await check('legacy missing artwork rows have a repair path even without Image o
 	assert.match(hook, /visible/)
 })
 
-const images = loadModule('src/utils/imageUtils.ts', {}, { URL })
 const track = (id = '2010', artwork = '', platform = 'Netease') => ({ id, platform, artwork })
 const plain = value => JSON.parse(JSON.stringify(value))
 function fixture(fetcher = async () => ({ code: 200, songs: [{ id: 2010, al: {}, album: { picId: '109951170012345678' } }] })) {
@@ -39,7 +41,7 @@ function fixture(fetcher = async () => ({ code: 200, songs: [{ id: 2010, al: {},
 			calls.push({ url, options })
 			const data = await fetcher(url, options)
 			return typeof data.text === 'function' ? data : { ok: true, text: async () => JSON.stringify(data) }
-		} }, 'crypto-js': CryptoJS,
+		} }, 'crypto-js': CryptoJS, '../playlistArtworkPolicy': policy,
 	}, { URL, ...clock })
 	const helper = loadModule('src/helpers/neteaseArtwork.ts', {
 		'@/player/PlayerStore': stores,
@@ -302,6 +304,29 @@ await check('manual refresh reloads the same image URL without persisting cache-
 	assert.ok(!f.stores.importedLocalMusicStore.getValue()[0].artwork.includes('cymusicArtworkRetry'))
 	h.unmount()
 })
+await check('manual head confirmation persists despite older row metadata, promotes cover and survives remount', async () => {
+	const f = fixture(), old = 'https://old/verified.jpg'
+	const original = { ...track('2010', old), verifiedArtwork: old }
+	f.stores.playListsStore.setValue([{ id: 'manual-list', artwork: 'https://old/list.jpg', coverImg: 'https://old/list.jpg', songs: [original] }])
+	// The row can lag a background confirmation/current-playing projection.
+	const h = hookFixture(f, track('2010', old))
+	const stale = h.render()
+	await f.helper.refreshTrackArtwork(track('2010', old))
+	const manual = h.render()
+	manual.onLoad()
+	h.unmount()
+	stale.onLoad()
+	assert(f.stored.has('music.playLists'), 'Manual success must persist before returning to the library')
+	const saved = plain(f.stored.get('music.playLists'))
+	assert(saved[0].songs[0].verifiedArtwork.endsWith('/109951170012345678.jpg'))
+	assert.equal(saved[0].coverImg, saved[0].songs[0].artwork)
+	assert.equal(saved[0].artwork, saved[0].coverImg)
+	assert(!saved[0].coverImg.includes('cymusicArtworkRetry'))
+	f.stores.playListsStore.setValue(saved)
+	const remount = hookFixture(f, saved[0].songs[0])
+	assert.equal(remount.render().source.uri, saved[0].coverImg)
+	remount.unmount()
+})
 await check('2000 recycled offscreen tracks do not fetch; entering visible range or current triggers repair', async () => {
 	const f = fixture()
 	const h = hookFixture(f)
@@ -321,6 +346,55 @@ await check('2000 recycled offscreen tracks do not fetch; entering visible range
 	h.render()
 	await h.settle()
 	assert.equal(f.calls.length, 2)
+	h.unmount()
+})
+await check('manual candidate survives artwork prop changes and failed-candidate fallback still confirms immediately', async () => {
+	const f = fixture(), old = 'https://old/cover.jpg'
+	const original = { ...track('2010', old), verifiedArtwork: 'https://other/verified.jpg' }
+	f.stores.playListsStore.setValue([{ id: 'list', songs: [original] }])
+	const h = hookFixture(f, track('2010', old))
+	h.render()
+	await f.helper.refreshTrackArtwork(track())
+	const manual = h.render()
+	h.track = track('2010', 'https://prop/change.jpg')
+	assert.equal(h.render().source.uri, manual.source.uri)
+	h.render().onError(); h.render()
+	const fallback = await h.settle()
+	assert.notEqual(fallback.source.uri, 'asset:default')
+	fallback.onLoad()
+	assert(f.stored.has('music.playLists'), 'Fallback of a manual refresh retains its revision and immediate confirmation')
+	assert.equal(f.stores.playListsStore.getValue()[0].songs[0].artwork, fallback.source.uri.split('?')[0])
+	h.unmount()
+})
+await check('rerender of another mounted copy cannot bless an old image with a new manual revision', async () => {
+	const gate = deferred(), f = fixture(() => gate.promise), old = 'https://old/cover.jpg'
+	const original = track('2010', old)
+	f.stores.playListsStore.setValue([{ id: 'list', songs: [original] }])
+	const a = hookFixture(f, original), b = hookFixture(f, original)
+	a.render(); b.render()
+	const task = f.helper.refreshTrackArtwork(original)
+	b.render().onLoad()
+	f.clock.advance(250)
+	assert.equal(f.writes.length, 0, 'An old displayed image cannot be relabeled as the new manual request')
+	gate.resolve({ songs: [{ id: 2010, album: { picUrl: 'https://new/manual.jpg' } }] })
+	await task
+	a.render().onLoad()
+	assert.equal(f.stores.playListsStore.getValue()[0].coverImg, 'https://new/manual.jpg')
+	a.unmount(); b.unmount()
+})
+await check('concurrent manual requests publish only the latest revision; later failed refresh retains saved artwork', async () => {
+	const gate = deferred(); let requests = 0
+	const f = fixture(() => { if (++requests === 1) return gate.promise; throw new Error('offline') })
+	f.stores.playListsStore.setValue([{ id: 'list', songs: [track()] }])
+	const h = hookFixture(f, track('2010', 'https://old/cover.jpg'))
+	h.render()
+	const first = f.helper.refreshTrackArtwork(track()), second = f.helper.refreshTrackArtwork(track())
+	gate.resolve({ songs: [{ id: 2010, album: { picUrl: 'https://latest/cover.jpg' } }] })
+	assert.deepEqual(await Promise.all([first, second]), [false, true])
+	h.render().onLoad()
+	assert.equal(f.stores.playListsStore.getValue()[0].coverImg, 'https://latest/cover.jpg')
+	assert.equal(await f.helper.refreshTrackArtwork(track()), false)
+	assert.equal(f.stores.playListsStore.getValue()[0].coverImg, 'https://latest/cover.jpg')
 	h.unmount()
 })
 await check('403/404 Image errors exhaust unique candidates and detail then settle on default without looping', async () => {

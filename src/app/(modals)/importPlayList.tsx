@@ -46,6 +46,7 @@ const ImportPlayList = () => {
 	const [preview, setPreview] = useState<RemotePlaylistResult | null>(null)
 	const previewArtwork = usePlaylistArtwork(preview)
 	const [isLoading, setIsLoading] = useState(false)
+	const [progress, setProgress] = useState<{ loaded: number; total: number } | null>(null)
 	const [isSaving, setIsSaving] = useState(false)
 	const [error, setError] = useState<string | null>(null)
 	const [customName, setCustomName] = useState('')
@@ -53,6 +54,7 @@ const ImportPlayList = () => {
 	const [importMode, setImportMode] = useState<PlaylistImportMode>('update')
 	const [platform, setPlatform] = useState<RemotePlaylistPlatform | undefined>()
 	const requestId = useRef(0)
+	const request = useRef<AbortController | null>(null)
 	const busy = useRef(false)
 	const saving = useRef(false)
 	const headerHeight = useHeaderHeight()
@@ -62,14 +64,18 @@ const ImportPlayList = () => {
 	useEffect(
 		() => () => {
 			requestId.current++
+			request.current?.abort()
 		},
 		[],
 	)
 
 	const invalidate = () => {
 		requestId.current++
+		request.current?.abort()
+		request.current = null
 		busy.current = false
 		setIsLoading(false)
+		setProgress(null)
 		setPreview(null)
 		setError(null)
 		setImportMode('update')
@@ -106,19 +112,25 @@ const ImportPlayList = () => {
 			return
 		}
 		const current = requestId.current
+		const controller = new AbortController()
+		request.current = controller
 		busy.current = true
 		setIsLoading(true)
 		try {
-			const response = await fetchRemotePlaylistFromInput(playlistUrl, platform)
+			const response = await fetchRemotePlaylistFromInput(playlistUrl, platform, {
+				signal: controller.signal,
+				onProgress: value => { if (current === requestId.current) setProgress(value) },
+			})
 			if (current === requestId.current) setPreview(response)
 		} catch (err) {
 			if (current === requestId.current) {
 				const detail = err instanceof Error ? err.message : ''
 				setError(detail ? `${text.importFailed}\n${detail}` : text.importFailed)
 			}
-			logError('Playlist preview:', err)
+			if (!controller.signal.aborted) logError('Playlist preview:', err)
 		} finally {
 			if (current === requestId.current) {
+				request.current = null
 				busy.current = false
 				setIsLoading(false)
 			}
@@ -273,6 +285,14 @@ const ImportPlayList = () => {
 									{isLoading ? text.recognizing : error && !preview ? text.retry : text.preview}
 								</Text>
 							</TouchableOpacity>
+							{isLoading && (
+								<View style={styles.preview}>
+									{progress && <Text accessibilityLiveRegion="polite" style={styles.hint}>{text.loadingSongs} {progress.loaded} / {progress.total}</Text>}
+									<TouchableOpacity accessibilityRole="button" style={styles.button} onPress={invalidate}>
+										<Text style={styles.buttonText}>{text.cancelFetch}</Text>
+									</TouchableOpacity>
+								</View>
+							)}
 							{preview && (
 								<View style={styles.preview}>
 									<Text style={styles.label}>{text.previewTitle}</Text>
@@ -297,6 +317,13 @@ const ImportPlayList = () => {
 									{preview.qqCompleteness?.unavailableSongIds?.length > 0 && (
 										<Text style={styles.hint}>{preview.qqCompleteness.unavailableSongIds.length} {text.unavailableSongs}</Text>
 									)}
+									{preview.neteaseCompleteness?.unavailableSongIds?.length > 0 && (
+										<Text style={styles.hint}>{preview.neteaseCompleteness.unavailableSongIds.length} {text.unavailableSongs}</Text>
+									)}
+									{preview.neteaseCompleteness?.failedSongIds?.length > 0 && (
+										<Text style={styles.hint}>{preview.neteaseCompleteness.failedSongIds.length} {text.failedSongDetails}</Text>
+									)}
+									{preview.songs.length === 0 && <Text style={styles.hint}>{text.emptyPlaylist}</Text>}
 									{existing && (
 										<View style={styles.row}>
 											{(['update', 'copy', 'merge'] as const).map((mode) => (
