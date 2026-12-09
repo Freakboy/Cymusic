@@ -84,9 +84,11 @@ await suite.check('actual TracksList retries failed/error/timeout current before
 			await h.facade.play(a)
 			if (failure === 'native') h.player.state = 'error'
 			if (failure === 'timeout') {
-				h.player.state = 'buffering'
-				h.player.emit(h.player.Event.PlaybackStateChanged, { state: 'buffering' })
-				await h.calls.timers.findLast((timer) => timer.delay === 45000).callback()
+				for (let attempt = 0; attempt < 4; attempt++) {
+					h.player.state = 'buffering'
+					h.player.emit(h.player.Event.PlaybackStateChanged, { state: 'buffering' })
+					await h.calls.timers.findLast((timer) => timer.delay === 45000).callback()
+				}
 			}
 			const queue = h.facade.getPlayList(), snapshot = JSON.stringify(queue), pending = deferred()
 			let requests = 0
@@ -172,7 +174,8 @@ await suite.check('confirmed rejection survives A B A and excludes repeated prov
 	assert.equal(h.player.queue.length, 0)
 	await h.facade.play(song('003testmid0002', { url: 'https://audio.test/b.mp3' }))
 	await h.facade.play(old)
-	assert.equal(h.player.queue.length, 0)
+	assert.equal(h.facade.getCurrentMusic().id, '003testmid0002', 'Repeated rejected A advances to playable B')
+	assert.equal(h.facade.getCurrentMusic().url, 'https://audio.test/b.mp3')
 })
 
 await suite.check('explicit retry calls provider and reinstalls its same stable URL after native failure', async () => {
@@ -213,10 +216,11 @@ await suite.check('A B A freshly resolves and isolates same URL during TTL, then
 		h.resolver.invalidateSource(a, url)
 		await h.facade.play(song('b', { url: 'https://audio.test/b.mp3' }))
 		await h.facade.play({ ...a, url })
-		assert.equal(requests, 1); assert.equal(h.player.queue.length, 0)
+		assert.equal(requests, 2, 'The failed song receives exactly one automatic fresh retry')
+		assert.equal(h.facade.getCurrentMusic().id, 'b', 'Repeated rejected A advances to playable B')
 		time += 60001
 		await h.facade.play({ ...a, url })
-		assert.equal(requests, 2, 'TTL expiry permits provider result, but still does not reuse item.url')
+		assert.equal(requests, 3, 'TTL expiry permits provider result, but still does not reuse item.url')
 		assert.equal(h.facade.getCurrentMusic().url, url); assert.equal(h.player.queue.length, 2)
 	} finally { Date.now = originalNow }
 })
@@ -285,7 +289,7 @@ await suite.check('negative QQ match is retried after failed resolution without 
 	assert.equal(searches, 2)
 })
 
-await suite.check('native errors retry once with fresh URL, stop without skipping, and explicit retry resets budget', async () => {
+await suite.check('native errors retry once, exhaust a one-song queue, and explicit retry resets budget', async () => {
 	const h = runtime(); await h.setup()
 	let calls = 0
 	h.source.getMusicUrl = async () => `https://audio.test/attempt-${++calls}.mp3`
@@ -328,6 +332,9 @@ await suite.check('Ready without audio output gets a bounded failure status; ret
 	const timer = h.calls.timers.findLast(timer => timer.delay === 45000)
 	assert(timer, 'Ready with no output must not disable the loading deadline')
 	await timer.callback(); await flush()
+	assert.equal(h.facade.isCurrentTrackRetryable(), false, 'First stall starts one automatic fresh retry')
+	h.player.emit(h.player.Event.IsPlayingChanged, { isPlaying: false })
+	await h.calls.timers.findLast(timer => timer.delay === 45000).callback(); await flush()
 	assert.equal(h.facade.isCurrentTrackRetryable(), true)
 	assert.equal(h.stores.playbackFailureStore.getValue(), true)
 	const pending = deferred()
@@ -349,6 +356,10 @@ await suite.check('buffering deadline releases failed load without condemning UR
 	h.player.emit(h.player.Event.PlaybackStateChanged, { state: 'buffering' })
 	const timer = h.calls.timers.findLast((timer) => timer.delay === 45000)
 	assert(timer); await timer.callback(); await flush()
+	assert.equal(h.facade.getCurrentMusic().url, 'https://audio.test/slow.mp3', 'Unconfirmed stall does not reject the stable URL')
+	h.player.state = 'buffering'
+	h.player.emit(h.player.Event.PlaybackStateChanged, { state: 'buffering' })
+	await h.calls.timers.findLast((timer) => timer.delay === 45000).callback(); await flush()
 	assert.equal(h.player.queue.length, 0)
 	assert.equal(h.stores.trackSourceLoadingStore.getValue(), null)
 	await h.facade.retryCurrentTrack()

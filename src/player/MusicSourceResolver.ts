@@ -37,7 +37,15 @@ export type SourceResult = {
 	userAgent?: string
 	cacheIdentity?: CacheIdentity
 }
-type ResolveSourceOptions = { requestType?: ResolveSourceRequestType; signal?: AbortSignal; fresh?: boolean }
+type ResolveSourceOptions = {
+	requestType?: ResolveSourceRequestType
+	signal?: AbortSignal
+	fresh?: boolean
+	/** Fresh automatic requests must still reject confirmed bad URLs. */
+	explicitRetry?: boolean
+	timeoutMs?: number
+	reportFailure?: boolean
+}
 const failures = new Map<string, Map<string, number>>()
 const FAILURE_LIMIT = 128
 const REJECTED_URL_LIMIT = 16
@@ -367,7 +375,7 @@ export async function resolveSource(
 			(async () => {
 				assertActive(controller.signal)
 				if (isUnavailable(item)) {
-					if (isCurrent) showToast('歌曲不可用', '该歌曲暂不可播放', 'error')
+					if (isCurrent && options.reportFailure !== false) showToast('歌曲不可用', '该歌曲暂不可播放', 'error')
 					throw new Error('歌曲不可用')
 				}
 				const local = await resolveLocalFile(rejected(item.url) || item.url === fakeAudioMp3Uri ? undefined : item.url)
@@ -404,7 +412,7 @@ export async function resolveSource(
 						userAgent: item.userAgent,
 						cacheIdentity: item.cacheSourceId && item.cacheQuality ? { sourceId: item.cacheSourceId, quality: item.cacheQuality } : undefined,
 					}
-				return resolveUncached(item, requestType, controller.signal, fresh, options.fresh === true)
+				return resolveUncached(item, requestType, controller.signal, fresh, options.explicitRetry ?? (options.fresh === true))
 			})(),
 			new Promise<never>((_, reject) => {
 				timer = setTimeout(
@@ -413,7 +421,7 @@ export async function resolveSource(
 						reject(new Error('音源请求超时'))
 						controller.abort()
 					},
-					isCurrent ? 30000 : 45000,
+					Math.max(1, Math.min(isCurrent ? 30000 : 45000, options.timeoutMs ?? Infinity)),
 				)
 			}),
 			new Promise<never>((_, reject) => {
@@ -430,7 +438,7 @@ export async function resolveSource(
 		if (isCurrent && !isUnavailable(item) && (!controller.signal.aborted || timedOut)) {
 			nowApiState.setValue('异常')
 			logError('获取音源失败', error)
-			showToast('获取音源失败', error instanceof Error ? error.message : String(error), 'error')
+			if (options.reportFailure !== false) showToast('获取音源失败', error instanceof Error ? error.message : String(error), 'error')
 		}
 		throw error
 	} finally {

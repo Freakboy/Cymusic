@@ -898,7 +898,7 @@ await check('native Play during error recovery resolves fresh and cancels delaye
 	assert.equal(h.player.isPlaying(), true)
 })
 
-await check('an invalid source clears safely without automatic skip or retry and Pause remains effective', async () => {
+await check('an invalid source begins one retry and Pause cancels it before another resolution', async () => {
 	const h = runtime()
 	await h.setup()
 	h.setResolver(async () => ({ url: 'missing-bundled-asset.mp3', wasCached: false }))
@@ -906,8 +906,9 @@ await check('an invalid source clears safely without automatic skip or retry and
 	await flush()
 	assert.equal(h.count('items'), 0)
 	assert.equal(h.count('clear'), 1)
-	assert.equal(h.delays.length, 0)
+	assert.equal(h.delays.length, 1)
 	h.facade.pause()
+	h.delays[0].resolve()
 	await selecting
 	assert.equal(h.sourceCalls.length, 1)
 	assert.equal(h.stores.trackSourceLoadingStore.getValue(), null)
@@ -930,9 +931,10 @@ await check('a current playback error retries the same song once and ignores dup
 	h.player.state = 'error'
 	h.emit('PlaybackError', { code: 'network' })
 	await flush()
-	assert.equal(h.player.queue.length, 0)
+	assert.equal(h.player.queue.length, 2)
+	assert.equal(h.facade.getCurrentMusic().id, 'b')
 	assert.equal(h.delays.length, 1)
-	assert.equal(h.sourceCalls.length, 2)
+	assert.equal(h.sourceCalls.length, 3)
 })
 
 await check('lyric/progress events reject another item, a retired queue timestamp and the silent placeholder', async () => {

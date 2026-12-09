@@ -41,13 +41,20 @@ await check('confirmed copyright advances to next queued song without altering q
 	assert.equal(h.facade.getCurrentMusic().url, 'https://audio.test/next.mp3')
 	assert.equal(h.facade.getPlayList(), queue); assert.equal(h.stores.repeatModeStore.getValue(), 'single')
 })
-await check('network/timeout/403/no-match/ambiguous copyright text do not advance', async () => {
+await check('ordinary failures retry then advance without being classified as copyright', async () => {
 	for (const failure of ['Network request failed', 'SOURCE_REQUEST_TIMEOUT', 'HTTP 403', 'QQ_MATCH_NOT_FOUND', '是否版权未知', '版权接口超时']) {
 		const h = runtime(), first = song('003testmid0001'), next = song('003testmid0002')
-		h.facade.addAll([first, next]); h.source.getMusicUrl = async () => { throw new Error(failure) }
+		let requests = 0
+		h.facade.addAll([first, next]); h.source.getMusicUrl = async (_title, _artist, mid) => {
+			requests++
+			if (mid === first.id) throw new Error(failure)
+			return 'https://audio.test/next.mp3'
+		}
 		await h.facade.play(first)
-		assert.equal(h.facade.getCurrentMusic().id, first.id, failure)
-		assert.equal(h.stores.playbackFailureStore.getValue(), true)
+		assert.equal(requests, 3, failure)
+		assert.equal(h.facade.getCurrentMusic().id, next.id, failure)
+		assert.equal(h.stores.playbackFailureStore.getValue(), false)
+		assert.notEqual(classifier.sourceFailureKind(new Error(failure)), 'copyright')
 	}
 })
 await check('actual playback status displays a safe localized cause, not a plugin message or signed URL', async () => {
@@ -77,12 +84,12 @@ await check('a working fallback still plays the original song after another sour
 	assert.equal(h.facade.getCurrentMusic().id, first.id)
 	assert.equal(h.facade.getCurrentMusic().url, 'https://audio.test/fallback.mp3')
 })
-await check('auto-next stops at the first ordinary failure rather than skipping it as well', async () => {
+await check('copyright and ordinary failures share the same bounded queue traversal', async () => {
 	const h = runtime(), songs = ['003testmid0001', '003testmid0002', '003testmid0003'].map(song)
 	let requests = 0
 	h.source.getMusicUrl = async (_title, _artist, mid) => { requests++; throw new Error(mid === songs[0].id ? 'NO_COPYRIGHT' : 'Network request failed') }
 	h.facade.addAll(songs); await h.facade.play(songs[0])
-	assert.equal(requests, 2); assert.equal(h.facade.getCurrentMusic().id, songs[1].id)
+	assert.equal(requests, 5); assert.equal(h.facade.getCurrentMusic().id, songs[2].id)
 	assert.equal(h.stores.playbackFailureReasonStore.getValue(), 'network')
 })
 await check('all-restricted queue is traversed at most once and stays failed without looping', async () => {

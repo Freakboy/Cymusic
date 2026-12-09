@@ -17,6 +17,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context'
 import type { Track } from '@/player/types'
 import { useSearchHot } from '@/hooks/useSearchHot'
+import type { HotKind } from '@/helpers/searchHot'
 import { useSearchDiscoveryText } from '@/locales/searchDiscovery'
 import TracksListItem from '@/components/TracksListItem'
 import myTrackPlayer from '@/helpers/trackPlayerIndex'
@@ -34,6 +35,8 @@ const SearchlistsScreen = () => {
 	const [searchType, setSearchType] = useState<SearchType>('songs')
 	const discoveryText = useSearchDiscoveryText()
 	const hotSongs = useSearchHot('songs', !search.trim() && searchType === 'songs')
+	const hotArtists = useSearchHot('artists', !search.trim() && searchType === 'artists')
+	const hotAlbums = useSearchHot('albums', !search.trim() && searchType === 'albums')
 	const hotPlaylists = useSearchHot('playlists', !search.trim() && searchType === 'playlists')
 	// Batched A -> B -> A edits still need a fresh request generation.
 	const [revision, setRevision] = useState(0)
@@ -54,8 +57,9 @@ const SearchlistsScreen = () => {
 	const { setActiveQueueId } = useQueue()
 	const latestHotSongs = useRef(hotSongs.tracks)
 	latestHotSongs.current = hotSongs.tracks
-	const latestHotPlaylists = useRef(hotPlaylists.tracks)
-	latestHotPlaylists.current = hotPlaylists.tracks
+	const hotCollections = { artists: hotArtists, albums: hotAlbums, playlists: hotPlaylists }
+	const latestHotCollections = useRef(hotCollections)
+	latestHotCollections.current = hotCollections
 	const hotInteractionGeneration = useRef(0)
 	const hotGeneration = hotInteractionGeneration.current
 	const selectHotSong = async (track: Track) => {
@@ -87,12 +91,26 @@ const SearchlistsScreen = () => {
 			Alert.alert(discoveryText.failed, cause instanceof Error ? cause.message : String(cause))
 		}
 	}
-	const selectHotPlaylist = (track: Track) => {
-		if (searchType !== 'playlists' || search.trim() || input.current.trim() ||
-			hotGeneration !== hotInteractionGeneration.current || latestHotPlaylists.current !== hotPlaylists.tracks ||
-			!hotPlaylists.tracks.some((item) => item.id === track.id)) return
-		router.navigate({ pathname: '/(tabs)/search/collection',
-			params: { kind: 'playlists', id: track.id, title: track.title } })
+	const selectHotCollection = (kind: Exclude<HotKind, 'songs'>, track: Track) => {
+		const section = hotCollections[kind]
+		if (
+			searchType !== kind ||
+			search.trim() ||
+			input.current.trim() ||
+			hotGeneration !== hotInteractionGeneration.current ||
+			latestHotCollections.current[kind].tracks !== section.tracks
+		)
+			return
+		const selected = section.tracks.find((item) => item.id === track.id)
+		if (!selected) return
+		if (kind === 'artists') {
+			router.navigate(`/(modals)/${selected.singerMID || selected.id}`)
+			return
+		}
+		router.navigate({
+			pathname: '/(tabs)/search/collection',
+			params: { kind, id: selected.albumMID || selected.id, title: selected.title },
+		})
 	}
 	useEffect(() => {
 		Animated.spring(slideAnim, {
@@ -260,71 +278,108 @@ const SearchlistsScreen = () => {
 					/>
 				) : (
 					<ScrollView
+						key={searchType}
 						keyboardShouldPersistTaps="handled"
 						contentContainerStyle={{ padding: 16, paddingBottom: 128 }}
 					>
 						{(
 							[
 								['songs', hotSongs],
+								['artists', hotArtists],
+								['albums', hotAlbums],
 								['playlists', hotPlaylists],
 							] as const
-						).filter(([kind]) => kind === searchType).map(([kind, section]) => (
-							<View key={kind} style={{ marginBottom: 24 }}>
-								<Text style={{ color: colors.text, fontSize: 18, marginBottom: 12 }}>
-									{discoveryText[kind]}
-								</Text>
-								{kind === 'playlists' && <Pressable accessibilityRole="button" disabled={section.loading}
-									onPress={section.refresh} style={{ minHeight: 44, justifyContent: 'center' }}>
-									<Text style={{ color: colors.primary }}>{discoveryText.refresh}</Text>
-								</Pressable>}
-								{section.loading && <ActivityIndicator />}
-								{section.error && (
-									<Pressable
-										accessibilityRole="button"
-										onPress={section.retry}
-										style={{ minHeight: 44, justifyContent: 'center' }}
-									>
-										<Text style={{ color: colors.text }}>
-											{discoveryText.error} {discoveryText.retry}
-										</Text>
-									</Pressable>
-								)}
-								{section.tracks.map((track) =>
-									kind === 'songs' ? (
-										<View key={track.id} style={{ marginBottom: 18 }}>
-											<TracksListItem track={track} onTrackSelect={selectHotSong} />
-										</View>
-									) : (
-										<TouchableOpacity
-											key={track.id}
-											style={{
-												flexDirection: 'row',
-												alignItems: 'center',
-												minHeight: 60,
-												marginBottom: 18,
-											}}
-											onPress={() => selectHotPlaylist(track)}
+						)
+							.filter(([kind]) => kind === searchType)
+							.map(([kind, section]) => (
+								<View key={kind} style={{ marginBottom: 24 }}>
+									<Text style={{ color: colors.text, fontSize: 18, marginBottom: 12 }}>
+										{discoveryText[kind]}
+									</Text>
+									{kind !== 'songs' && (
+										<Pressable
+											accessibilityRole="button"
+											disabled={section.loading}
+											onPress={section.refresh}
+											style={{ minHeight: 44, justifyContent: 'center' }}
 										>
-											<Image
-												source={{ uri: track.artwork }}
-												style={{ width: 50, height: 50, borderRadius: 5, marginRight: 13 }}
-											/>
-											<Text style={{ color: colors.text, fontSize: 16, flex: 1 }}>
-												{track.title}
+											<Text style={{ color: colors.primary }}>{discoveryText.refresh}</Text>
+										</Pressable>
+									)}
+									{section.loading && <ActivityIndicator />}
+									{section.error && (
+										<Pressable
+											accessibilityRole="button"
+											onPress={section.retry}
+											style={{ minHeight: 44, justifyContent: 'center' }}
+										>
+											<Text style={{ color: colors.text }}>
+												{discoveryText.error} {discoveryText.retry}
 											</Text>
-										</TouchableOpacity>
-									),
-								)}
-								{kind === 'playlists' && !section.loading && !section.error && section.hasMore &&
-									<Pressable accessibilityRole="button" onPress={section.loadMore} style={{ minHeight: 44, justifyContent: 'center' }}>
-										<Text style={{ color: colors.primary }}>{discoveryText.more}</Text>
-									</Pressable>}
-								{kind === 'playlists' && !section.loading && !section.error && section.hasMore === false &&
-									<Text style={{ color: colors.textMuted }}>{discoveryText.end}</Text>}
-							</View>
-						))}
-						{(searchType === 'artists' || searchType === 'albums') &&
-							<Text style={{ color: colors.textMuted }}>{text.prompt}</Text>}
+										</Pressable>
+									)}
+									{section.tracks.map((track) =>
+										kind === 'songs' ? (
+											<View key={track.id} style={{ marginBottom: 18 }}>
+												<TracksListItem track={track} onTrackSelect={selectHotSong} />
+											</View>
+										) : (
+											<TouchableOpacity
+												key={track.id}
+												accessibilityRole="button"
+												accessibilityLabel={[track.title, kind === 'albums' ? track.artist : '']
+													.filter(Boolean)
+													.join(', ')}
+												style={{
+													flexDirection: 'row',
+													alignItems: 'center',
+													minHeight: 60,
+													marginBottom: 18,
+												}}
+												onPress={() => selectHotCollection(kind, track)}
+											>
+												<Image
+													source={{ uri: track.artwork }}
+													style={{
+														width: 50,
+														height: 50,
+														borderRadius: kind === 'artists' ? 25 : 5,
+														marginRight: 13,
+													}}
+												/>
+												<View style={{ flex: 1 }}>
+													<Text numberOfLines={2} style={{ color: colors.text, fontSize: 16 }}>
+														{track.title}
+													</Text>
+													{kind === 'albums' && !!track.artist && (
+														<Text
+															numberOfLines={1}
+															style={{ color: colors.textMuted, marginTop: 4 }}
+														>
+															{track.artist}
+														</Text>
+													)}
+												</View>
+											</TouchableOpacity>
+										),
+									)}
+									{kind !== 'songs' && !section.loading && !section.error && section.hasMore && (
+										<Pressable
+											accessibilityRole="button"
+											onPress={section.loadMore}
+											style={{ minHeight: 44, justifyContent: 'center' }}
+										>
+											<Text style={{ color: colors.primary }}>{discoveryText.more[kind]}</Text>
+										</Pressable>
+									)}
+									{kind !== 'songs' &&
+										!section.loading &&
+										!section.error &&
+										section.hasMore === false && (
+											<Text style={{ color: colors.textMuted }}>{discoveryText.end[kind]}</Text>
+										)}
+								</View>
+							))}
 					</ScrollView>
 				)}
 			</View>

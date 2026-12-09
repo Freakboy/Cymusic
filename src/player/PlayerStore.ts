@@ -47,6 +47,8 @@ export const playbackIntentStore = new GlobalState<'play' | 'pause' | 'stop'>('p
 export const playbackFailureStore = new GlobalState<boolean>(false)
 /** Safe category only; provider messages may contain credentials or signed URLs. */
 export const playbackFailureReasonStore = new GlobalState<PlaybackFailureKind | null>(null)
+/** Automatic recovery is transient and is never restored on cold launch. */
+export const playbackRecoveryStore = new GlobalState<'retrying' | 'exhausted' | null>(null)
 
 // Invalidate synchronously, even when preferences change away and back during I/O.
 function invalidateOnChange<T>(store: GlobalState<T>, key: (value: T) => string) {

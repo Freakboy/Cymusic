@@ -3,10 +3,12 @@ import { ThemeColors, screenPadding } from '@/constants/tokens'
 import myTrackPlayer from '@/helpers/trackPlayerIndex'
 import { useThemeColors } from '@/hooks/useAppTheme'
 import { useUtilsStyles } from '@/styles'
+import { nowLanguage } from '@/utils/i18n'
 import { isSameMediaItem } from '@/utils/mediaItem'
+import { Ionicons } from '@expo/vector-icons'
 import { FlashList, type FlashListRef } from '@shopify/flash-list'
 import React, { useCallback, useEffect, useMemo, useRef } from 'react'
-import { StyleSheet, Text, View } from 'react-native'
+import { StyleSheet, Text, TouchableOpacity, View } from 'react-native'
 import { Image } from 'expo-image'
 import type { Track } from '@/player/types'
 import { useIsPlaying } from '@rntp/player'
@@ -50,6 +52,7 @@ export const NowPlayList = React.memo(({ tracks }: TracksListProps) => {
 	const listRef = useRef<FlashListRef<Track>>(null)
 	const currentMusic = myTrackPlayer.useCurrentMusic()
 	const playing = useIsPlaying()
+	const removeText = nowLanguage.useValue()?.startsWith('en') ? 'Remove from queue' : '从播放列表移除'
 
 	const initialIndex = useMemo(
 		() =>
@@ -68,6 +71,10 @@ export const NowPlayList = React.memo(({ tracks }: TracksListProps) => {
 		await myTrackPlayer.play(selectedTrack as IMusic.IMusicItem)
 	}, [])
 
+	const handleTrackRemove = useCallback(async (track: Track) => {
+		await myTrackPlayer.remove(track as IMusic.IMusicItem)
+	}, [])
+
 	const renderItem = useCallback(
 		({ item: track }: { item: Track }) => {
 			const isActiveTrack = isSameMediaItem(
@@ -75,18 +82,30 @@ export const NowPlayList = React.memo(({ tracks }: TracksListProps) => {
 				currentMusic as IMusic.IMusicItem | null | undefined,
 			)
 			return (
-				<TracksListItem
-					track={track}
-					onTrackSelect={handleTrackSelect}
-					isActiveTrack={isActiveTrack}
-					isPlaying={isActiveTrack && !!playing}
-				/>
+				<View style={styles.queueItem}>
+					<View style={styles.track}>
+						<TracksListItem
+							track={track}
+							onTrackSelect={handleTrackSelect}
+							isActiveTrack={isActiveTrack}
+							isPlaying={isActiveTrack && !!playing}
+						/>
+					</View>
+					<TouchableOpacity
+						onPress={() => handleTrackRemove(track)}
+						style={styles.removeButton}
+						accessibilityRole="button"
+						accessibilityLabel={`${removeText}: ${track.title}`}
+					>
+						<Ionicons name="close" size={22} color={colors.textMuted} />
+					</TouchableOpacity>
+				</View>
 			)
 		},
-		[handleTrackSelect, currentMusic, playing],
+		[handleTrackSelect, handleTrackRemove, currentMusic, playing, styles, colors.textMuted, removeText],
 	)
 
-	const keyExtractor = useCallback((item: Track) => item.id, [])
+	const keyExtractor = useCallback((item: Track) => JSON.stringify([item.platform ?? null, item.id]), [])
 
 	useEffect(() => {
 		if (initialIndex > 0) {
@@ -148,6 +167,20 @@ const createStyles = (colors: ThemeColors, utilsStyles: ReturnType<typeof useUti
 		},
 		contentContainer: {
 			paddingBottom: 128,
+		},
+		queueItem: {
+			flexDirection: 'row',
+			alignItems: 'center',
+		},
+		track: {
+			flex: 1,
+			minWidth: 0,
+		},
+		removeButton: {
+			width: 44,
+			minHeight: 44,
+			alignItems: 'center',
+			justifyContent: 'center',
 		},
 		itemDivider: {
 			...utilsStyles.itemSeparator,

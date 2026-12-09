@@ -184,6 +184,81 @@ for (const response of [
 	await assert.rejects(hot.fetchSearchHot('playlists'))
 }
 
+// Catalogue payloads keep their real pagination units and navigable metadata IDs.
+const catalogueBody = (kind, list, code = 0) => ({
+	code: 0,
+	[kind === 'artists' ? 'singerList' : 'new_album']: {
+		code,
+		data: { [kind === 'artists' ? 'singerlist' : 'albums']: list },
+	},
+})
+hotResponse = catalogueBody('artists', [
+	{ singer_mid: 'artist-mid', singer_name: 'Artist' },
+	{ singer_mid: 'artist-mid', singer_name: 'Duplicate artist' },
+])
+const artists = await hot.fetchSearchHot('artists', undefined, 1)
+assert.equal(artists.length, 1)
+assert.equal(artists[0].id, 'artist-mid')
+assert.equal(artists[0].singerMID, 'artist-mid')
+assert.equal(artists[0].isArtist, true)
+assert.equal(artists[0].searchKind, undefined)
+assert.match(artists[0].artwork, /T001R500x500M000artist-mid\.jpg$/)
+assert.equal(hotRequest[0], hot.HOT_CATALOGUE_URL)
+assert.equal(hotRequest[1].timeout, 10000)
+assert.equal(hotRequest[1].headers.referer, 'https://y.qq.com/')
+assert.deepEqual(JSON.parse(hotRequest[1].params.data), {
+	singerList: {
+		module: 'Music.SingerListServer',
+		method: 'get_singer_list',
+		param: { area: -100, sex: -100, genre: -100, index: -100, sin: 80, cur_page: 2 },
+	},
+})
+hotResponse = catalogueBody('albums', [
+	{
+		mid: 'album-mid',
+		name: 'Album',
+		singers: [{ name: 'One' }, { name: 'Two' }],
+		photo: { pic_mid: 'album-mid_1' },
+	},
+])
+const albums = await hot.fetchSearchHot('albums', undefined, 1)
+assert.equal(albums[0].albumMID, 'album-mid')
+assert.equal(albums[0].searchKind, 'albums')
+assert.equal(albums[0].artist, 'One, Two')
+assert.match(albums[0].artwork, /T002R500x500M000album-mid_1\.jpg$/)
+assert.deepEqual(JSON.parse(hotRequest[1].params.data), {
+	new_album: {
+		module: 'newalbum.NewAlbumServer',
+		method: 'get_new_album_info',
+		param: { area: 1, start: 20, num: 20 },
+	},
+})
+for (const kind of ['artists', 'albums']) {
+	for (const response of [
+		{ code: 1 },
+		{ code: 0 },
+		catalogueBody(kind, [], 1),
+		catalogueBody(kind, []),
+		catalogueBody(kind, [{}]),
+		catalogueBody(kind, null),
+	]) {
+		hotResponse = response
+		await assert.rejects(hot.fetchSearchHot(kind))
+	}
+	hotResponse = catalogueBody(kind, [])
+	assert.equal((await hot.fetchSearchHot(kind, undefined, 2)).length, 0)
+	const cancelled = new AbortController()
+	cancelled.abort()
+	const previousRequest = hotRequest
+	await assert.rejects(hot.fetchSearchHot(kind, cancelled.signal), /HOT_CANCELLED/)
+	await assert.rejects(hot.fetchSearchHot(kind, undefined, 100), /Invalid hot page/)
+	assert.equal(
+		hotRequest,
+		previousRequest,
+		'Cancelled and out-of-bounds pages never hit the network',
+	)
+}
+
 // Actual hook: independent failures/retries, hide/unmount cancellation, stale completion.
 const slots = [],
 	effects = [],
@@ -222,6 +297,7 @@ const react = {
 const hook = load('src/hooks/useSearchHot.ts', {
 	react,
 	'@/helpers/searchHot': {
+		HOT_PAGE_SIZES: hot.HOT_PAGE_SIZES,
 		fetchSearchHot: (kind, signal, page) =>
 			new Promise((resolve, reject) => requests.push({ kind, signal, page, resolve, reject })),
 	},
@@ -287,7 +363,10 @@ assert.equal(sections[1].tracks.length, 10, 'Failed append keeps existing lists'
 sections[1].retry()
 render()
 assert.equal(requests.at(-1).page, 1, 'Retry uses the failed page')
-requests.at(-1).resolve([{ id: 'list-9', title: 'Duplicate' }, { id: 'list-10', title: 'New' }])
+requests.at(-1).resolve([
+	{ id: 'list-9', title: 'Duplicate' },
+	{ id: 'list-10', title: 'New' },
+])
 await flush()
 render()
 assert.equal(sections[1].tracks.length, 11)
@@ -308,7 +387,9 @@ await flush()
 render()
 assert.equal(sections[1].tracks.length, 10, 'Refresh replaces rather than appends')
 assert.equal(sections[1].tracks[0].id, 'list-0')
-console.log('PASS: playlist refresh, append deduplication, failed-page retry, double-click guard, end and stale refresh')
+console.log(
+	'PASS: playlist refresh, append deduplication, failed-page retry, double-click guard, end and stale refresh',
+)
 sections[0].retry()
 render()
 for (const slot of slots) slot.cleanup?.()
@@ -316,6 +397,75 @@ assert.equal(requests.at(-1).signal.aborted, true)
 console.log(
 	'PASS: signed search categories/pages, classified bounded fallback, cancellation; real hot endpoint parsing and independent hook retry/stale states',
 )
+
+for (const kind of ['artists', 'albums']) {
+	slots.length = 0
+	effects.length = 0
+	requests.length = 0
+	let section
+	const renderCatalogue = (visible = true) => {
+		cursor = 0
+		section = hook(kind, visible)
+		while (effects.length) effects.shift()()
+	}
+	const firstPage = Array.from({ length: hot.HOT_PAGE_SIZES[kind] }, (_, i) => ({
+		id: `${kind}-${i}`,
+	}))
+	renderCatalogue(false)
+	assert.equal(requests.length, 0, 'Hidden categories do not fetch')
+	renderCatalogue()
+	requests.at(-1).resolve(firstPage)
+	await flush()
+	renderCatalogue()
+	assert.equal(section.hasMore, true)
+	section.loadMore()
+	section.loadMore()
+	renderCatalogue()
+	assert.equal(requests.length, 2, 'Double clicks issue one page request')
+	assert.equal(requests.at(-1).page, 1)
+	requests.at(-1).reject(new Error('offline'))
+	await flush()
+	renderCatalogue()
+	assert.equal(
+		section.tracks.length,
+		firstPage.length,
+		'An append failure retains the current catalogue',
+	)
+	assert.equal(section.error, true)
+	section.retry()
+	renderCatalogue()
+	assert.equal(requests.at(-1).page, 1)
+	requests.at(-1).resolve([firstPage[0], { id: `${kind}-new` }])
+	await flush()
+	renderCatalogue()
+	assert.equal(section.tracks.length, firstPage.length + 1, 'Appends deduplicate metadata IDs')
+	assert.equal(section.hasMore, false, 'A short final page ends pagination')
+	const count = requests.length
+	section.loadMore()
+	renderCatalogue()
+	assert.equal(requests.length, count)
+	section.refresh()
+	renderCatalogue()
+	assert.equal(requests.at(-1).page, 0)
+	const stale = requests.at(-1)
+	renderCatalogue(false)
+	assert.equal(stale.signal.aborted, true)
+	renderCatalogue()
+	stale.resolve([{ id: 'stale' }])
+	requests.at(-1).resolve([{ id: 'refreshed' }])
+	await flush()
+	renderCatalogue()
+	assert.equal(section.tracks.length, 1)
+	assert.equal(
+		section.tracks[0].id,
+		'refreshed',
+		'Refresh replaces old content and ignores aborted responses',
+	)
+	for (const slot of slots) slot.cleanup?.()
+	console.log(
+		`PASS: ${kind} pagination, retained content on error, retry, refresh, request gating and cancellation`,
+	)
+}
 
 // Actual search screen handlers: default snapshot queue, explicit append and hidden/stale rows.
 slots.length = 0
@@ -332,8 +482,22 @@ let savedMode = null,
 	blockedPlayback
 const screenPlayback = [],
 	screenAlerts = []
-const hotEnable = new Map(), screenNavigation = []
+const hotEnable = new Map(),
+	screenNavigation = []
 const playlistInventory = [{ id: 'popular-list', title: 'Popular list', searchKind: 'playlists' }]
+let artistInventory = [
+	{ id: 'popular-artist', singerMID: 'artist-mid', title: 'Popular artist', isArtist: true },
+]
+const albumInventory = [
+	{
+		id: 'new-album',
+		albumMID: 'album-mid',
+		title: 'New album',
+		artist: 'Album artist',
+		searchKind: 'albums',
+	},
+]
+const discoveryActions = []
 const Screen = load('src/app/(tabs)/search/index.tsx', {
 	react,
 	'react/jsx-runtime': { jsx, jsxs: jsx },
@@ -342,22 +506,44 @@ const Screen = load('src/app/(tabs)/search/index.tsx', {
 	'@/constants/tokens': {},
 	'@/hooks/useAppTheme': { useThemeColors: () => ({}) },
 	'@/helpers/searchAll': { default: async () => ({ data: [], hasMore: false }), __esModule: true },
-	'@/locales/sourceSearch': { useSourceSearchText: () => ({ playlists: 'Playlists', albums: 'Albums', prompt: 'Enter a query' }) },
+	'@/locales/sourceSearch': {
+		useSourceSearchText: () => ({
+			playlists: 'Playlists',
+			albums: 'Albums',
+			prompt: 'Enter a query',
+		}),
+	},
 	'@/locales/searchDiscovery': {
 		useSearchDiscoveryText: () => ({
 			songs: 'Hot songs',
+			artists: 'Hot artists',
+			albums: 'New albums',
 			playlists: 'Hot playlists',
+			more: { artists: 'More artists', albums: 'More albums', playlists: 'More playlists' },
+			end: { artists: 'No more artists', albums: 'No more albums', playlists: 'No more playlists' },
+			refresh: 'Refresh',
 			failed: 'Failed',
 		}),
 	},
 	'@/utils/i18n': { t: (key) => key },
 	'@/hooks/useSearchHot': {
-		useSearchHot: (kind, enabled) => { hotEnable.set(kind, enabled); return ({
-			tracks: kind === 'songs' ? inventory : playlistInventory,
-			loading: false,
-			error: false,
-			retry() {},
-		}) },
+		useSearchHot: (kind, enabled) => {
+			hotEnable.set(kind, enabled)
+			return {
+				tracks: {
+					songs: inventory,
+					artists: artistInventory,
+					albums: albumInventory,
+					playlists: playlistInventory,
+				}[kind],
+				loading: false,
+				error: false,
+				retry() {},
+				hasMore: kind !== 'songs',
+				refresh: () => discoveryActions.push([kind, 'refresh']),
+				loadMore: () => discoveryActions.push([kind, 'more']),
+			}
+		},
 	},
 	'@/helpers/trackPlayerIndex': {
 		async play(track) {
@@ -415,8 +601,14 @@ const rowHandler = () =>
 renderScreen()
 assert.equal(hotEnable.get('songs'), true)
 assert.equal(hotEnable.get('playlists'), false)
-assert.ok(!nodes(screenTree).some((node) => node.type === 'Text' && node.props.children === 'Hot playlists'),
-	'Songs category must not contain the hot playlist section')
+assert.equal(hotEnable.get('artists'), false)
+assert.equal(hotEnable.get('albums'), false)
+assert.ok(
+	!nodes(screenTree).some(
+		(node) => node.type === 'Text' && node.props.children === 'Hot playlists',
+	),
+	'Songs category must not contain the hot playlist section',
+)
 assert.ok(
 	!nodes(screenTree).some((node) => node.type === 'MenuView'),
 	'Do not add an empty-query mode UI',
@@ -487,12 +679,17 @@ assert.equal(
 )
 await rowHandler()(inventory[0])
 assert.equal(screenPlayback.length, beforeHidden + 1)
-const beforeBatched = screenPlayback.length, batchedHandler = rowHandler()
+const beforeBatched = screenPlayback.length,
+	batchedHandler = rowHandler()
 const batchedInput = nodes(screenTree).find((node) => node.type === 'TextInput').props.onChangeText
 batchedInput('temporary')
 batchedInput('')
 await batchedHandler(inventory[0])
-assert.equal(screenPlayback.length, beforeBatched, 'Batched query-away-and-back still invalidates cached hot rows')
+assert.equal(
+	screenPlayback.length,
+	beforeBatched,
+	'Batched query-away-and-back still invalidates cached hot rows',
+)
 renderScreen()
 for (const mode of ['append', 'newplaylist']) {
 	savedMode = mode
@@ -523,37 +720,131 @@ console.log(
 	'PASS: actual hot song handler default snapshot/explicit append, independent queue IDs, hidden/stale guards and errors',
 )
 
-const selectCategory = (label) => nodes(screenTree).find((node) => node.type === 'Pressable' &&
-	nodes(node).some((child) => child.type === 'Text' && child.props.children === label)).props.onPress()
-const oldSongHandler = rowHandler(), beforeCategoryPlay = screenPlayback.length
+const selectCategory = (label) =>
+	nodes(screenTree)
+		.find(
+			(node) =>
+				node.type === 'Pressable' &&
+				nodes(node).some((child) => child.type === 'Text' && child.props.children === label),
+		)
+		.props.onPress()
+const oldSongHandler = rowHandler(),
+	beforeCategoryPlay = screenPlayback.length
 selectCategory('Playlists')
 await oldSongHandler(inventory[0])
-assert.equal(screenPlayback.length, beforeCategoryPlay, 'Category intent blocks old song clicks before re-render')
+assert.equal(
+	screenPlayback.length,
+	beforeCategoryPlay,
+	'Category intent blocks old song clicks before re-render',
+)
 renderScreen()
 assert.equal(hotEnable.get('songs'), false)
 assert.equal(hotEnable.get('playlists'), true)
 assert.ok(!nodes(screenTree).some((node) => node.type === 'TracksListItem'))
-assert.ok(!nodes(screenTree).some((node) => node.type === 'Text' && node.props.children === 'Hot songs'))
-const playlistHandler = nodes(screenTree).find((node) => node.type === 'TouchableOpacity').props.onPress
+assert.ok(
+	!nodes(screenTree).some((node) => node.type === 'Text' && node.props.children === 'Hot songs'),
+)
+const playlistHandler = nodes(screenTree).find((node) => node.type === 'TouchableOpacity').props
+	.onPress
 playlistHandler()
 assert.equal(screenNavigation.at(-1).params.id, 'popular-list')
 const beforeCategoryNavigation = screenNavigation.length
 selectCategory('find.artists')
 playlistHandler()
-assert.equal(screenNavigation.length, beforeCategoryNavigation, 'Old playlist clicks are blocked during category change')
+assert.equal(
+	screenNavigation.length,
+	beforeCategoryNavigation,
+	'Old playlist clicks are blocked during category change',
+)
 renderScreen()
 assert.equal(hotEnable.get('songs'), false)
 assert.equal(hotEnable.get('playlists'), false)
-assert.ok(!nodes(screenTree).some((node) => node.type === 'TouchableOpacity' || node.type === 'TracksListItem'))
-selectCategory('Albums')
+assert.equal(hotEnable.get('artists'), true)
+assert.equal(hotEnable.get('albums'), false)
+assert.ok(
+	nodes(screenTree).some((node) => node.type === 'Text' && node.props.children === 'Hot artists'),
+)
+assert.ok(!nodes(screenTree).some((node) => node.type === 'TracksListItem'))
+const staleArtistClick = nodes(screenTree).find((node) => node.type === 'TouchableOpacity').props
+	.onPress
+staleArtistClick()
+assert.equal(screenNavigation.at(-1), '/(modals)/artist-mid')
+selectCategory('More artists')
+selectCategory('Refresh')
+assert.deepEqual(discoveryActions.slice(-2), [
+	['artists', 'more'],
+	['artists', 'refresh'],
+])
+artistInventory = [{ id: 'replacement-artist', title: 'Replacement artist', isArtist: true }]
 renderScreen()
-assert.ok(nodes(screenTree).some((node) => node.type === 'Text' && node.props.children === 'Enter a query'))
-assert.ok(!nodes(screenTree).some((node) => node.type === 'TouchableOpacity' || node.type === 'TracksListItem'))
+const beforeStaleArtist = screenNavigation.length
+staleArtistClick()
+assert.equal(screenNavigation.length, beforeStaleArtist, 'Refresh invalidates old artist rows')
+const artistClick = nodes(screenTree).find((node) => node.type === 'TouchableOpacity').props.onPress
+selectCategory('Albums')
+artistClick()
+assert.equal(
+	screenNavigation.length,
+	beforeStaleArtist,
+	'Category intent blocks artist navigation before render',
+)
+renderScreen()
+assert.equal(hotEnable.get('artists'), false)
+assert.equal(hotEnable.get('albums'), true)
+assert.ok(
+	nodes(screenTree).some((node) => node.type === 'Text' && node.props.children === 'New albums'),
+)
+assert.ok(
+	nodes(screenTree).some((node) => node.type === 'Text' && node.props.children === 'Album artist'),
+)
+const albumClick = nodes(screenTree).find((node) => node.type === 'TouchableOpacity').props.onPress
+albumClick()
+assert.equal(screenNavigation.at(-1).params.kind, 'albums')
+assert.equal(screenNavigation.at(-1).params.id, 'album-mid')
+assert.equal(screenNavigation.at(-1).params.title, 'New album')
+selectCategory('More albums')
+selectCategory('Refresh')
+assert.deepEqual(discoveryActions.slice(-2), [
+	['albums', 'more'],
+	['albums', 'refresh'],
+])
+const beforeAlbumInput = screenNavigation.length
+nodes(screenTree)
+	.find((node) => node.type === 'TextInput')
+	.props.onChangeText('query')
+albumClick()
+assert.equal(
+	screenNavigation.length,
+	beforeAlbumInput,
+	'Input intent blocks album rows before render',
+)
+renderScreen()
+assert.ok(!nodes(screenTree).some((node) => node.type === 'TouchableOpacity'))
+assert.ok(
+	[...hotEnable.values()].every((enabled) => !enabled),
+	'Keyword search suspends discovery requests',
+)
+nodes(screenTree)
+	.find((node) => node.type === 'TextInput')
+	.props.onChangeText('')
+renderScreen()
+albumClick()
+assert.equal(
+	screenNavigation.length,
+	beforeAlbumInput,
+	'Clearing the query cannot revive old album rows',
+)
 selectCategory('find.songs')
 renderScreen()
 await oldSongHandler(inventory[0])
-assert.equal(screenPlayback.length, beforeCategoryPlay, 'Category-away-and-back does not revive old song callbacks')
-console.log('PASS: songs/playlists/artist/album discovery separation, request gating and stale category clicks')
+assert.equal(
+	screenPlayback.length,
+	beforeCategoryPlay,
+	'Category-away-and-back does not revive old song callbacks',
+)
+console.log(
+	'PASS: four discovery categories, artist/album detail routes, controls, request gating and stale clicks',
+)
 
 if (process.argv.includes('--online')) {
 	const online = load('src/helpers/searchAll.ts', { ...imports, axios }).default
@@ -566,9 +857,18 @@ if (process.argv.includes('--online')) {
 	assert.ok(secondPage.data.length > 0)
 	console.log(`ONLINE PASS: signed songs page 2: ${secondPage.data.length}`)
 	const remote = load('src/helpers/searchHot.ts', { axios })
-	for (const kind of ['songs', 'playlists']) {
+	for (const kind of ['songs', 'artists', 'albums', 'playlists']) {
 		const tracks = await remote.fetchSearchHot(kind)
 		assert.ok(tracks.length > 0)
 		console.log(`ONLINE PASS: hot ${kind}: ${tracks.length}, first=${tracks[0].title}`)
+		if (kind === 'artists' || kind === 'albums') {
+			const next = await remote.fetchSearchHot(kind, undefined, 1)
+			assert.ok(next.length > 0)
+			assert.ok(
+				!next.some((track) => tracks.some((previous) => previous.id === track.id)),
+				'Next page must advance',
+			)
+			console.log(`ONLINE PASS: hot ${kind} page 2: ${next.length}, first=${next[0].title}`)
+		}
 	}
 }

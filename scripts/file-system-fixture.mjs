@@ -121,6 +121,7 @@ export function createFixture() {
 			'playbackIntentStore',
 			'playbackFailureStore',
 			'playbackFailureReasonStore',
+			'playbackRecoveryStore',
 		]
 		const stores = Object.fromEntries(storeNames.map((name) => [name, state()]))
 		stores.qualityStore.setValue('128k')
