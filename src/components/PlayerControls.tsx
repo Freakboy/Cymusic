@@ -52,10 +52,9 @@ export const SkipToNextButton = React.memo(({ iconSize = 30, disabled = false }:
 	const colors = useThemeColors()
 	const trackSkipLoading = trackSkipLoadingStore.useValue()
 	const isLoading = trackSkipLoading === 'next'
-	const isDisabled = disabled || trackSkipLoading !== null
 
 	return (
-		<TouchableOpacity activeOpacity={0.7} hitSlop={10} disabled={isDisabled} onPress={myTrackPlayer.skipToNext}>
+		<TouchableOpacity activeOpacity={0.7} hitSlop={10} disabled={disabled} onPress={myTrackPlayer.skipToNext}>
 			<View style={styles.iconContainer}>
 				{isLoading ? (
 					<ActivityIndicator size="small" color={colors.text} />
@@ -71,13 +70,11 @@ export const SkipToPreviousButton = React.memo(({ iconSize = 30 }: PlayerButtonP
 	const colors = useThemeColors()
 	const trackSkipLoading = trackSkipLoadingStore.useValue()
 	const isLoading = trackSkipLoading === 'previous'
-	const isDisabled = trackSkipLoading !== null
 
 	return (
 		<TouchableOpacity
 			activeOpacity={0.7}
 			hitSlop={10}
-			disabled={isDisabled}
 			onPress={myTrackPlayer.skipToPrevious}
 		>
 			<View style={styles.iconContainer}>

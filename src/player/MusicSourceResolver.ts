@@ -255,8 +255,9 @@ async function resolveUncached(
 					let loaded: IMusic.MusicApi
 					try {
 						if (isLxSource(api)) touchedRuntime = true
-						loaded = await loadResolverSource(api)
+						loaded = await loadResolverSource(api, false, signal)
 					} catch (error) {
+						if (signal.aborted) throw error
 						failures.push({ stage: 'load', platform, kind: sourceFailureKind(error, false) })
 						continue
 					}
@@ -287,8 +288,9 @@ async function resolveUncached(
 					// The cache pass may have replaced the native singleton with another source.
 					if (isLxSource(api)) {
 						try {
-							loaded = await loadResolverSource(api)
+							loaded = await loadResolverSource(api, false, signal)
 						} catch (error) {
+							if (signal.aborted) throw error
 							failures.push({ stage: 'load', platform, kind: sourceFailureKind(error, false) })
 							continue
 						}
@@ -334,12 +336,14 @@ async function resolveUncached(
 			}
 			throw resolutionFailure(failures)
 		} finally {
-			// Fallback closures belong to a runtime. Restore the selected closure before unlocking.
+			// Restore only for a live caller. Cancellation retires the singleton before
+			// unlocking, including an abort while selected-source restoration is pending.
 			if (touchedRuntime) {
 				const latest = musicApiSelectedStore.getValue()
-				if (latest && isLxSource(latest)) {
+				if (!signal.aborted && latest && isLxSource(latest)) {
 					try {
-						const restored = await loadResolverSource(latest)
+						const restored = await loadResolverSource(latest, false, signal)
+						assertActive(signal)
 						if (musicApiSelectedStore.getValue() === latest)
 							musicApiSelectedStore.setValue(restored)
 					} catch {

@@ -457,7 +457,10 @@ const initLxMusicScript = (
 	scriptId: string,
 	info: Record<string, string>,
 	script: string,
+	signal?: AbortSignal,
 ): Promise<LxRuntime> => {
+	// A queued, cancelled caller must not replace another caller's healthy runtime.
+	if (signal?.aborted) return Promise.reject(new Error('SOURCE_CANCELLED'))
 	const runtime: LxRuntime = {
 		pendingRequests: new Map(),
 		settledRequestTypes: new Map(),
@@ -473,21 +476,25 @@ const initLxMusicScript = (
 		const timeout = setTimeout(() => {
 			failRuntime(runtime, new Error('脚本初始化超时'))
 		}, 10000)
+		const abort = () => failRuntime(runtime, new Error('SOURCE_CANCELLED'))
 		const init = {
 			resolve: () => {
 				if (runtime.init !== init) return
 				runtime.init = null
 				clearTimeout(timeout)
+				signal?.removeEventListener('abort', abort)
 				resolve(runtime)
 			},
 			reject: (error: Error) => {
 				if (runtime.init !== init) return
 				runtime.init = null
 				clearTimeout(timeout)
+				signal?.removeEventListener('abort', abort)
 				reject(error)
 			},
 		}
 		runtime.init = init
+		signal?.addEventListener('abort', abort, { once: true })
 
 		try {
 			runtime.removeListener = onScriptAction(event => handleScriptAction(runtime, event))
@@ -666,10 +673,11 @@ export const adaptLxMusicScript = async (
  */
 export const reloadLxMusicScript = async (
 	musicApi: IMusic.MusicApi,
+	signal?: AbortSignal,
 ): Promise<SourceMusicApi> => {
 	try {
 		const info = parseLxMusicScriptInfo(musicApi.script)
-		const runtime = await initLxMusicScript(musicApi.id, info, musicApi.script)
+		const runtime = await initLxMusicScript(musicApi.id, info, musicApi.script, signal)
 
 		return {
 			...musicApi,

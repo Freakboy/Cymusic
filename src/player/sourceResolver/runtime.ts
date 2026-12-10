@@ -49,8 +49,10 @@ export const isLxSource = (api: IMusic.MusicApi) =>
 export async function loadResolverSource(
 	api: IMusic.MusicApi,
 	reload = false,
+	signal?: AbortSignal,
 ): Promise<SourceMusicApi> {
-	if (isLxSource(api)) return reloadLxMusicScript(api)
+	if (signal?.aborted) throw new Error('SOURCE_CANCELLED')
+	if (isLxSource(api)) return reloadLxMusicScript(api, signal)
 	if (!reload && typeof api.getMusicUrl === 'function') return api
 	const module = { exports: {} as ModuleExports }
 	new Function('module', 'exports', 'require', api.script)(module, module.exports, () => {})

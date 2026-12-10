@@ -128,6 +128,7 @@ let currentIndex = -1
 let playerSubscriptions: { remove(): void }[] = []
 let controlRevision = 0
 let activeTrackSkip: symbol | null = null
+let currentSourceController: AbortController | null = null
 let nativeQueue: {
 	token: string
 	track: Track
@@ -454,6 +455,12 @@ function retireTrackSkip() {
 	trackSkipLoadingStore.setValue(null)
 }
 
+function cancelCurrentSource() {
+	const controller = currentSourceController
+	currentSourceController = null
+	controller?.abort()
+}
+
 function adoptPreparedTransition(item: MediaItem | null | undefined, index: number | null): boolean {
 	const slot = installedNext
 	const value = slot?.value
@@ -551,6 +558,7 @@ function reset() {
 	retireTrackSkip()
 	playbackIntentStore.setValue('stop')
 	trackSourceLoadingStore.setValue(null)
+	cancelCurrentSource()
 	nativeQueue = null
 	restoredSession = null
 	ReactNativeTrackPlayer.clear()
@@ -1445,6 +1453,7 @@ const deleteMusicApiById = (musicApiId: string) => {
 }
 const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, skipOperation?: symbol, recovery?: PlaybackRecovery, fresh = false): Promise<void> => {
 	let trackSourceLoadingToken: string | null = null
+	let sourceController: AbortController | null = null
 	let operation = recovery
 	try {
 		// A direct selection supersedes an older Next/Previous request. Its late
@@ -1485,6 +1494,7 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 			if (!fresh && nativeQueue && getNativeTrackIdentity(firstItem)?.token === nativeQueue.token &&
 				isSameMediaItem(musicItem, nativeQueue.track as IMusic.IMusicItem)) {
 				trackSourceLoadingStore.setValue(null)
+				cancelCurrentSource()
 				if (forcePlay || ReactNativeTrackPlayer.getActiveMediaItemIndex() !== 0 ||
 					ReactNativeTrackPlayer.getPlaybackState() === PlaybackState.Error) {
 					// A fresh transport token also retires already-queued placeholder events.
@@ -1508,6 +1518,11 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 		operation.revision = controlRevision
 		operation.automatic = !!recovery
 		playbackRecovery = operation
+		// Supersede the old request before the new one joins the serialized source runtime.
+		// Aborting releases a slow provider and prevents its remaining fallbacks from running.
+		cancelCurrentSource()
+		sourceController = new AbortController()
+		currentSourceController = sourceController
 		trackSourceLoadingToken = createTrackSourceLoadingToken(musicItem)
 		playbackFailureStore.setValue(false)
 		playbackFailureReasonStore.setValue(null)
@@ -1526,6 +1541,7 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 		try {
 			source = await resolveSource(musicItem, {
 				requestType: 'current',
+				signal: sourceController.signal,
 				fresh: fresh || !!restoredSession || operation.retried,
 				explicitRetry: !recovery && (fresh || !!restoredSession),
 				timeoutMs: Math.min(30000, SONG_RESOLUTION_BUDGET_MS - operation.resolutionSpent, recoveryTimeRemaining(operation)),
@@ -1601,6 +1617,7 @@ const play = async (musicItem?: IMusic.IMusicItem | null, forcePlay?: boolean, s
 			}
 		}
 	} finally {
+		if (currentSourceController === sourceController) currentSourceController = null
 		if (
 			trackSourceLoadingToken &&
 			trackSourceLoadingStore.getValue() === trackSourceLoadingToken
@@ -1678,10 +1695,7 @@ const runWithTrackSkipLoading = async (
 	direction: 'next' | 'previous',
 	action: (operation: symbol) => Promise<void>,
 ) => {
-	if (activeTrackSkip) {
-		return
-	}
-
+	// A later click replaces the pending target; it must never wait for network recovery.
 	const operation = Symbol(direction)
 	activeTrackSkip = operation
 	trackSkipLoadingStore.setValue(direction)

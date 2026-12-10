@@ -114,6 +114,65 @@ await test('overlapping init calls each settle once; a retired timeout cannot cl
 	assertRetired(f, earlyRuntime)
 })
 
+await test('an already cancelled reload leaves the active source and native generation intact', async () => {
+	const f = createSourceFixture(), api = await f.initialized('active'), controller = new AbortController()
+	const runtime = f.adapter.inspectRuntime(), generation = f.native.generation, loads = f.native.loads.length
+	controller.abort()
+	const result = observe(f.adapter.reloadLxMusicScript(api, controller.signal))
+	await flush()
+	try {
+		assert.equal(result.status, 'rejected')
+		assert.match(result.error.message, /SOURCE_CANCELLED/)
+		assert.equal(f.adapter.inspectRuntime(), runtime)
+		assert.equal(runtime.inited, true)
+		assert.equal(f.native.generation, generation)
+		assert.equal(f.native.loads.length, loads)
+		assert.equal(f.clock.timers.size, 0)
+	} finally { f.facade.destroy() }
+	assertRetired(f, runtime)
+})
+
+await test('every init ending removes its abort listener; late cancellation cannot destroy a newer runtime', async () => {
+	for (const ending of ['success', 'failure', 'timeout', 'replacement', 'abort']) {
+		const f = createSourceFixture(), api = await f.initialized('seed'), controller = new AbortController()
+		const listeners = new Set(), signal = controller.signal
+		const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal)
+		signal.addEventListener = (type, listener, options) => {
+			if (type === 'abort') listeners.add(listener)
+			add(type, listener, options)
+		}
+		signal.removeEventListener = (type, listener, options) => {
+			if (type === 'abort') listeners.delete(listener)
+			remove(type, listener, options)
+		}
+		const result = observe(f.adapter.reloadLxMusicScript(api, signal)), runtime = f.adapter.inspectRuntime()
+		const abort = [...listeners][0]
+		assert.equal(listeners.size, 1)
+		if (ending === 'success') f.native.init()
+		if (ending === 'failure') f.native.init(undefined, { status: false, errorMessage: 'failed init' })
+		if (ending === 'timeout') f.clock.advance(10000)
+		if (ending === 'replacement') await f.initialized('replacement')
+		if (ending === 'abort') controller.abort()
+		await result.done
+		assert.equal(result.status, ending === 'success' ? 'fulfilled' : 'rejected')
+		assert.equal(result.count, 1)
+		assert.equal(listeners.size, 0)
+		if (ending === 'success') {
+			controller.abort()
+			assert.equal(runtime.disposed, false, 'A settled init must no longer own cancellation of this source')
+		} else assertRetired(f, runtime)
+		await f.initialized('latest')
+		const latest = f.adapter.inspectRuntime(), destroys = f.native.destroys.length
+		// Model an abort callback already captured for delivery before listener removal.
+		abort(); controller.abort(); await flush()
+		assert.equal(f.adapter.inspectRuntime(), latest)
+		assert.equal(latest.inited, true)
+		assert.equal(f.native.destroys.length, destroys)
+		assert.equal(result.count, 1)
+		f.facade.destroy(); assertRetired(f, latest)
+	}
+})
+
 await test('same business request key has distinct attempts and unchanged script request context', async () => {
 	const f = createSourceFixture()
 	const api = await f.initialized('requests')
