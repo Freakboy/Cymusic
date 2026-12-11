@@ -24,6 +24,7 @@ function tracksList(h, id, queueId = 'owned') {
 	const navigation = [], queueChanges = []
 	const react = {
 		memo: (component) => component, useCallback: (callback) => callback, useMemo: (compute) => compute(),
+		useRef: (value) => ({ current: value }), useEffect() {},
 		createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
 	}
 	const { TracksList } = loadModule('src/components/TracksList.tsx', {

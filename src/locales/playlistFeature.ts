@@ -49,6 +49,10 @@ const zh = {
 	coverFailed: '封面选择失败，请重试。',
 	importFailed: '识别失败，歌单可能不可访问、链接已失效或网络异常。请检查后重试，本地数据未更改。',
 	saveFailed: '保存失败，请重试。',
+	searchSongs: '搜索歌单内的歌名、歌手或专辑',
+	clearSearch: '清除',
+	searchResults: '找到 {count} / {total} 首歌曲',
+	noSearchResults: '歌单中没有匹配的歌曲',
 }
 
 const en: typeof zh = {
@@ -104,6 +108,10 @@ const en: typeof zh = {
 	importFailed:
 		'Preview failed. The playlist may be unavailable, the link may have expired, or the network may be offline. Check and retry. Local data has not changed.',
 	saveFailed: 'Could not save. Please retry.',
+	searchSongs: 'Find a song, artist or album in this playlist',
+	clearSearch: 'Clear',
+	searchResults: '{count} of {total} songs',
+	noSearchResults: 'No matching songs in this playlist',
 }
 
 export function usePlaylistFeatureText() {

@@ -4,9 +4,9 @@ import myTrackPlayer from '@/helpers/trackPlayerIndex'
 import { useQueue } from '@/store/queue'
 import { useUtilsStyles } from '@/styles'
 import { isSameMediaItem } from '@/utils/mediaItem'
-import { FlashList, FlashListProps } from '@shopify/flash-list'
+import { FlashList, FlashListProps, FlashListRef } from '@shopify/flash-list'
 import { router } from 'expo-router'
-import React, { useCallback, useMemo } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef } from 'react'
 import { StyleProp, Text, View, ViewStyle } from 'react-native'
 import { Image } from 'expo-image'
 import type { Track } from '@/player/types'
@@ -15,6 +15,10 @@ import { QueueControls } from './QueueControls'
 export type TracksListProps = {
 	id: string
 	tracks: Track[]
+	/** Keep the complete playlist for playback when the displayed rows are filtered. */
+	playbackTracks?: Track[]
+	emptyMessage?: string
+	scrollResetKey?: string
 	scrollEnabled?: boolean
 	style?: FlashListProps<Track>['style']
 	contentInsetAdjustmentBehavior?: FlashListProps<Track>['contentInsetAdjustmentBehavior']
@@ -37,6 +41,9 @@ export const TracksList = React.memo(
 	({
 		id,
 		tracks,
+		playbackTracks = tracks,
+		emptyMessage = 'No songs found',
+		scrollResetKey,
 		scrollEnabled = true,
 		style,
 		contentInsetAdjustmentBehavior,
@@ -56,6 +63,11 @@ export const TracksList = React.memo(
 		const { activeQueueId, setActiveQueueId } = useQueue()
 		const currentMusic = myTrackPlayer.useCurrentMusic()
 		const playing = useIsPlaying()
+		const listRef = useRef<FlashListRef<Track>>(null)
+		useEffect(() => {
+			if (scrollResetKey !== undefined)
+				listRef.current?.scrollToOffset({ offset: 0, animated: false })
+		}, [scrollResetKey])
 
 		const ItemDivider = useCallback(
 			() => <View style={{ ...utilsStyles.itemSeparator, marginVertical: 9, marginLeft: 60 }} />,
@@ -64,7 +76,7 @@ export const TracksList = React.memo(
 		const emptyListComponent = useMemo(
 			() => (
 				<View>
-					<Text style={utilsStyles.emptyContentText}>No songs found</Text>
+					<Text style={utilsStyles.emptyContentText}>{emptyMessage}</Text>
 					<Image
 						contentFit="cover"
 						cachePolicy="memory-disk"
@@ -74,7 +86,7 @@ export const TracksList = React.memo(
 					/>
 				</View>
 			),
-			[utilsStyles],
+			[utilsStyles, emptyMessage],
 		)
 
 		const handleTrackSelect = useCallback(
@@ -92,17 +104,17 @@ export const TracksList = React.memo(
 				if (isChangingQueue) {
 					await myTrackPlayer.playWithReplacePlayList(
 						selectedTrack as IMusic.IMusicItem,
-						(numsToPlay ? tracks.slice(0, numsToPlay) : tracks) as IMusic.IMusicItem[],
+						(numsToPlay ? playbackTracks.slice(0, numsToPlay) : playbackTracks) as IMusic.IMusicItem[],
 					)
 					setActiveQueueId(id)
 				} else {
 					await myTrackPlayer.playWithReplacePlayList(
 						selectedTrack as IMusic.IMusicItem,
-						tracks as IMusic.IMusicItem[],
+						playbackTracks as IMusic.IMusicItem[],
 					)
 				}
 			},
-			[id, activeQueueId, tracks, setActiveQueueId, currentMusic, numsToPlay],
+			[id, activeQueueId, playbackTracks, setActiveQueueId, currentMusic, numsToPlay],
 		)
 
 		const renderItem = useCallback(
@@ -145,11 +157,11 @@ export const TracksList = React.memo(
 			() =>
 				!hideQueueControls ? (
 					<QueueControls
-						tracks={numsToPlay ? tracks.slice(0, numsToPlay) : tracks}
+						tracks={numsToPlay ? playbackTracks.slice(0, numsToPlay) : playbackTracks}
 						style={{ paddingBottom: 20 }}
 					/>
 				) : undefined,
-			[hideQueueControls, tracks, numsToPlay],
+			[hideQueueControls, playbackTracks, numsToPlay],
 		)
 
 		const combinedListHeader = useMemo(() => {
@@ -180,9 +192,12 @@ export const TracksList = React.memo(
 
 		return (
 			<FlashList
+				ref={listRef}
 				style={style}
 				contentInsetAdjustmentBehavior={contentInsetAdjustmentBehavior}
 				data={tracks}
+				keyboardShouldPersistTaps="handled"
+				keyboardDismissMode="on-drag"
 				extraData={listExtraData}
 				scrollEnabled={scrollEnabled}
 				contentContainerStyle={{ paddingTop: 10, paddingBottom: 128 }}

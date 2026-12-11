@@ -2,11 +2,13 @@ import { PlaylistTracksList } from '@/components/PlaylistTracksList'
 import { screenPadding } from '@/constants/tokens'
 import myTrackPlayer, { playListsStore } from '@/helpers/trackPlayerIndex'
 import { Playlist } from '@/helpers/types'
+import { filterPlaylistTracks } from '@/helpers/filter'
+import { usePlaylistFeatureText } from '@/locales/playlistFeature'
 
 import { useDefaultStyles } from '@/styles'
 import { Redirect, router, useLocalSearchParams } from 'expo-router'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ActivityIndicator, Alert, Text, TouchableOpacity, View } from 'react-native'
+import { ActivityIndicator, Alert, Pressable, Text, TextInput, TouchableOpacity, View } from 'react-native'
 import type { Track } from '@/player/types'
 import { refreshRemotePlaylist } from '@/helpers/remotePlaylistStore'
 import { getPlaylistReference, remotePlaylistId } from '@/helpers/userApi/remotePlaylist'
@@ -15,6 +17,7 @@ import { useThemeColors } from '@/hooks/useAppTheme'
 const PlaylistScreen = () => {
 	const defaultStyles = useDefaultStyles()
 	const colors = useThemeColors()
+	const text = usePlaylistFeatureText()
 	const [refreshing, setRefreshing] = useState(false)
 	const [refreshError, setRefreshError] = useState('')
 	const busy = useRef(false)
@@ -25,6 +28,12 @@ const PlaylistScreen = () => {
 		return () => { mounted.current = false }
 	}, [])
 	const { name: playlistID } = useLocalSearchParams<{ name: string }>()
+	const [search, setSearch] = useState({ playlistID, value: '' })
+	const query = search.playlistID === playlistID ? search.value : ''
+	const searching = !!query.trim()
+	useEffect(() => {
+		setSearch((current) => current.playlistID === playlistID ? current : { playlistID, value: '' })
+	}, [playlistID])
 	const playlists = playListsStore.useValue() as Playlist[] | null
 
 	const playlist = useMemo(() => {
@@ -35,6 +44,7 @@ const PlaylistScreen = () => {
 	const songs = useMemo(() => {
 		return playlist?.songs || []
 	}, [playlist])
+	const filteredSongs = useMemo(() => filterPlaylistTracks(songs, query), [songs, query])
 
 	const handleDeleteTrack = useCallback(
 		(_trackId: string, track: Track) => {
@@ -71,9 +81,50 @@ const PlaylistScreen = () => {
 
 	return (
 		<View style={defaultStyles.container}>
+			<View style={{ paddingHorizontal: screenPadding.horizontal, paddingVertical: 8, gap: 8 }}>
+				<View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+					<TextInput
+						value={query}
+						onChangeText={(value) => setSearch({ playlistID, value })}
+						placeholder={text.searchSongs}
+						accessibilityLabel={text.searchSongs}
+						placeholderTextColor={colors.placeholder}
+						autoCapitalize="none"
+						autoCorrect={false}
+						returnKeyType="search"
+						style={{
+							flex: 1,
+							minHeight: 44,
+							borderRadius: 8,
+							paddingHorizontal: 12,
+							fontSize: 16,
+							color: colors.text,
+							backgroundColor: colors.surfaceMuted,
+						}}
+					/>
+					{query.length > 0 && (
+						<Pressable
+							onPress={() => setSearch({ playlistID, value: '' })}
+							accessibilityRole="button"
+							accessibilityLabel={text.clearSearch}
+							style={{ minHeight: 44, minWidth: 44, alignItems: 'center', justifyContent: 'center' }}
+						>
+							<Text style={{ color: colors.primary }}>{text.clearSearch}</Text>
+						</Pressable>
+					)}
+				</View>
+				{searching && (
+					<Text style={{ color: colors.textMuted }}>
+						{text.searchResults.replace('{count}', String(filteredSongs.length)).replace('{total}', String(songs.length))}
+					</Text>
+				)}
+			</View>
 			<PlaylistTracksList
 				playlist={playlist as Playlist}
 				tracks={songs as Track[]}
+				visibleTracks={searching ? filteredSongs as Track[] : undefined}
+				emptyMessage={searching ? text.noSearchResults : undefined}
+				scrollResetKey={JSON.stringify([playlistID, query])}
 				allowDelete={true}
 				onDeleteTrack={handleDeleteTrack}
 				scrollEnabled={true}

@@ -13,6 +13,7 @@ import { usePlaylistArtwork } from '@/hooks/usePlaylistArtwork'
 type PlaylistTracksListProps = {
 	playlist: Playlist
 	tracks: Track[]
+	visibleTracks?: Track[]
 	allowDelete?: boolean
 	onDeleteTrack?: TracksListProps['onDeleteTrack']
 	headerAccessory?: ReactNode
@@ -25,11 +26,14 @@ type PlaylistTracksListProps = {
 	onSelectAll?: () => void
 	deleteSelectedTracks?: () => void
 	exportSelectedTracks?: () => void
-} & Pick<TracksListProps, 'scrollEnabled' | 'style' | 'contentInsetAdjustmentBehavior'>
+} & Pick<TracksListProps, 'scrollEnabled' | 'style' | 'contentInsetAdjustmentBehavior' | 'emptyMessage' | 'scrollResetKey'>
 
 export const PlaylistTracksList = ({
 	playlist,
 	tracks,
+	visibleTracks,
+	emptyMessage,
+	scrollResetKey,
 	scrollEnabled = false,
 	style,
 	contentInsetAdjustmentBehavior,
@@ -49,9 +53,6 @@ export const PlaylistTracksList = ({
 	const defaultStyles = useDefaultStyles()
 	const styles = useMemo(() => createStyles(defaultStyles), [defaultStyles])
 	const artwork = usePlaylistArtwork(playlist)
-	// const filteredPlaylistTracks = useMemo(() => {
-	// 	return playlist.tracks.filter(trackTitleFilter(search))
-	// }, [playlist.tracks, search])
 
 	return (
 		<TracksList
@@ -64,37 +65,44 @@ export const PlaylistTracksList = ({
 			ListHeaderComponent={
 				<View>
 					{headerAccessory}
-					<View style={styles.artworkImageContainer}>
-						<Image
-							contentFit="cover"
-							cachePolicy="memory-disk"
-							priority="high"
-							recyclingKey={artwork.source.uri}
-							source={artwork.source}
-							placeholder={artwork.placeholder}
-							onError={artwork.onError}
-							style={styles.artworkImage}
-						/>
-					</View>
+					{visibleTracks === undefined && (
+						<>
+							<View style={styles.artworkImageContainer}>
+								<Image
+									contentFit="cover"
+									cachePolicy="memory-disk"
+									priority="high"
+									recyclingKey={artwork.source.uri}
+									source={artwork.source}
+									placeholder={artwork.placeholder}
+									onError={artwork.onError}
+									style={styles.artworkImage}
+								/>
+							</View>
 
-					<Text numberOfLines={1} style={styles.playlistNameText}>
-						{playlist.title}
-					</Text>
+							<Text numberOfLines={1} style={styles.playlistNameText}>
+								{playlist.title}
+							</Text>
 
-					<QueueControls
-						style={{ paddingTop: 24 }}
-						tracks={tracks}
-						showImportMenu={showImportMenu}
-						onImportTrack={onImportTrack}
-						isMultiSelectMode={isMultiSelectMode}
-						onSelectAll={onSelectAll}
-						isAllSelected={selectedTracks.size === tracks.length}
-						deleteSelectedTracks={deleteSelectedTracks}
-						exportSelectedTracks={exportSelectedTracks}
-					/>
+							<QueueControls
+								style={{ paddingTop: 24 }}
+								tracks={tracks}
+								showImportMenu={showImportMenu}
+								onImportTrack={onImportTrack}
+								isMultiSelectMode={isMultiSelectMode}
+								onSelectAll={onSelectAll}
+								isAllSelected={selectedTracks.size === tracks.length}
+								deleteSelectedTracks={deleteSelectedTracks}
+								exportSelectedTracks={exportSelectedTracks}
+							/>
+						</>
+					)}
 				</View>
 			}
-			tracks={tracks}
+			tracks={visibleTracks ?? tracks}
+			playbackTracks={tracks}
+			emptyMessage={emptyMessage}
+			scrollResetKey={scrollResetKey}
 			allowDelete={allowDelete}
 			onDeleteTrack={onDeleteTrack}
 			isMultiSelectMode={isMultiSelectMode}
